@@ -80,7 +80,8 @@ function isExpectedConsoleError(msg) {
 }
 
 export const test = base.extend({
-  context: async ({ context }, use) => {
+  // Asking for harness makes this finish before the servers are stopped.
+  context: async ({ context, harness }, use) => {
     const errors = [];
     context.on('page', (page) => {
       page.on('pageerror', (err) => errors.push(`Uncaught: ${err.stack || err}`));
