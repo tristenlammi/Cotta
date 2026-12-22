@@ -367,12 +367,19 @@ function answerServer(first) {
       clearTimeout(timer);
       step = r.step;
       waiting = !asks;
-      const fields = r.questions.map((q) => h('input', {
+      const said = (title, text, id) => (title || text) && h('div', { class: 'check', id },
+        h('span', {}, 'Message from the server'),
+        title && h('strong', {}, title),
+        text && h('p', { class: 'signin-text' }, text));
+      const waitText = r.title || r.instruction ? 'Waiting for the server…'
+        : 'Waiting for the server. If it sent a request to your phone, approve it there.';
+      const fields = r.questions.map((q, i) => h('input', {
         class: 'input', type: q.echo ? 'text' : 'password',
+        'aria-describedby': q.message ? `signin-message-${i}` : null,
         autocomplete: asksForCode(q.prompt) ? 'one-time-code' : 'off',
         autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
       }));
-      const status = h('p', { class: 'muted', role: 'status' }, asks ? 'Your answer goes straight to the server. Cotta doesn\'t save it.' : 'Waiting for the server…');
+      const status = h('p', { class: 'muted', role: 'status' }, asks ? 'Your answer goes straight to the server. Cotta doesn\'t save it.' : waitText);
       const submit = asks && h('button', { class: 'btn primary', type: 'submit' }, 'Continue');
       form.onsubmit = (ev) => {
         ev.preventDefault();
@@ -389,11 +396,11 @@ function answerServer(first) {
         h('h2', { id: 'signin-title' }, `Sign in to ${r.server.name}`),
         h('p', { class: 'mono muted signin-addr' }, r.server.addr),
         r.again && h('p', { class: 'error', role: 'alert' }, 'The server didn\'t accept that and is asking again.'),
-        (r.title || r.instruction) && h('div', { class: 'check' },
-          h('span', {}, 'Message from the server'),
-          r.title && h('strong', {}, r.title),
-          r.instruction && h('p', { class: 'signin-text' }, r.instruction)),
-        ...fields.map((f, i) => h('label', { class: 'field' }, h('span', {}, r.questions[i].prompt || 'Answer'), f)),
+        said(r.title, r.instruction),
+        ...fields.flatMap((f, i) => [
+          said('', r.questions[i].message, `signin-message-${i}`),
+          h('label', { class: 'field' }, h('span', {}, r.questions[i].prompt || 'Answer'), f),
+        ]),
         status,
         h('div', { class: 'dialog-actions' }, h('button', { class: 'btn quiet', type: 'button', onclick: cancel }, 'Cancel'), submit),
       ].filter(Boolean));

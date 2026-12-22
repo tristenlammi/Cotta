@@ -48,12 +48,14 @@ type signinServer struct {
 }
 
 type questionJSON struct {
-	Prompt string `json:"prompt"`
-	Echo   bool   `json:"echo"`
+	Message string `json:"message"` // the server's lines before the question
+	Prompt  string `json:"prompt"`
+	Echo    bool   `json:"echo"`
 }
 
 // signinStep is what the browser shows. Without questions there is nothing to
-// answer, only to wait for.
+// answer, only to wait for; without any text either, the server is silent and
+// the browser says so in its own words.
 type signinStep struct {
 	ID          string         `json:"signin"`
 	Step        int            `json:"step"`
@@ -94,7 +96,7 @@ type signins struct {
 }
 
 // startSignin runs dial in the background on behalf of s.owner. dial may
-// sign in to several servers in turn, each with its own asker.
+// sign in to several servers in turn, each with its own asker and stalled.
 func (a *API) startSignin(s *signin, dial func(context.Context) (*ssh.Client, error)) {
 	raw := make([]byte, 16)
 	rand.Read(raw)
@@ -233,7 +235,7 @@ func (g *signins) asker(s *signin, server signinServer) sshx.Asker {
 		}
 		step := signinStep{ID: s.id, Server: server, Title: r.Name, Instruction: r.Instruction, Again: r.Again, Questions: []questionJSON{}}
 		for _, q := range r.Questions {
-			step.Questions = append(step.Questions, questionJSON{Prompt: q.Prompt, Echo: q.Echo})
+			step.Questions = append(step.Questions, questionJSON{Message: q.Message, Prompt: q.Prompt, Echo: q.Echo})
 		}
 
 		s.mu.Lock()
@@ -264,6 +266,25 @@ func (g *signins) asker(s *signin, server signinServer) sshx.Asker {
 		case <-ctx.Done():
 			return nil, context.Cause(ctx)
 		}
+	}
+}
+
+// stalled returns the counterpart of asker for a server that is silent: it
+// shows that there is nothing to do but wait, or approve the sign-in elsewhere.
+func (g *signins) stalled(s *signin, server signinServer) func() {
+	return func() {
+		if !g.admit(s) {
+			return // it goes on without telling, as with a message
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		showing := s.step.Step > 0 && s.step.Server == server && len(s.step.Questions) == 0 && s.step.Title+s.step.Instruction != ""
+		if s.done || s.reply != nil || showing { // over, or the server's own words are up
+			return
+		}
+		s.step = signinStep{ID: s.id, Step: s.step.Step + 1, Server: server, Questions: []questionJSON{}}
+		s.since, s.seen = time.Now().Add(-noticeDelay), false // it has been long enough already
+		s.announce()
 	}
 }
 
@@ -440,6 +461,9 @@ func (a *API) replySignin(w http.ResponseWriter, r *http.Request, s *signin, ste
 		return
 	case errors.Is(err, sshx.ErrNoAnswer):
 		fail(w, http.StatusUnprocessableEntity, "signin_timeout", "Time ran out before the server got an answer. Connect again.")
+		return
+	case errors.Is(err, sshx.ErrStalled):
+		fail(w, http.StatusBadGateway, "signin_timeout", "Time ran out while waiting for the server to finish the sign-in. Connect again.")
 		return
 	case errors.Is(err, sshx.ErrHungUp):
 		fail(w, http.StatusBadGateway, "signin_hung_up", "The server closed the connection before sign-in was finished. Connect again.")

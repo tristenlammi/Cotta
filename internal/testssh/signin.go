@@ -13,6 +13,9 @@ type SignIn struct {
 	// First is a method that must succeed before the questions: "password",
 	// "publickey", or "" for none.
 	First string
+	// Silence, if set, runs before the questions and holds up the server
+	// without a word, as when it waits for an approval on a phone.
+	Silence func()
 	// Rounds are asked in order; all must be answered right.
 	Rounds []Round
 	// Tries is how often a wrongly answered round is asked in all before the
@@ -81,6 +84,9 @@ func (s *Server) askQuestions(cfg *ssh.ServerConfig, in *SignIn) {
 	then := func(next ssh.ServerAuthCallbacks) error { return &ssh.PartialSuccessError{Next: next} }
 
 	questions := func(_ ssh.ConnMetadata, ask ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+		if in.Silence != nil {
+			in.Silence()
+		}
 		for _, r := range in.Rounds {
 			if err := s.askRound(ask, r, max(1, in.Tries)); err != nil {
 				return nil, err

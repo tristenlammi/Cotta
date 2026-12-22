@@ -25,7 +25,7 @@ func TestAsksForPassword(t *testing.T) {
 		"Password or token:": false, "Password + OTP:": false, "Enter PASSCODE:": false, "Passphrase:": false, "Password Password:": false,
 		"Your password will expire. Code:": false,
 	} {
-		if got := asksForPassword(CleanText(prompt, maxPrompt, false), "demo", "web-01:22"); got != want {
+		if got := asksForPassword(CleanText(prompt, maxText, false), "demo", "web-01:22"); got != want {
 			t.Errorf("%q: got %v, want %v", prompt, got, want)
 		}
 	}
@@ -45,9 +45,34 @@ func TestMentionsOther(t *testing.T) {
 		{"Your password has expired", both[:1], true},
 		{"Choose a new password. A code follows.", both, true},
 	} {
-		if got := mentionsOther(Round{Instruction: tc.text}, tc.prompts); got != tc.want {
+		if got := mentionsOther(tc.text, "", tc.prompts); got != tc.want {
 			t.Errorf("%q with %q: got %v, want %v", tc.text, tc.prompts, got, tc.want)
 		}
+	}
+	// Right before the question, a code is about that question.
+	if !mentionsOther("", "Enter your one-time code", both) || mentionsOther("", "Welcome", both) {
+		t.Error("the lines before the question are judged wrongly")
+	}
+}
+
+func TestSplitPrompt(t *testing.T) {
+	for raw, want := range map[string][2]string{
+		"Password: ":                          {"", "Password:"},
+		"Welcome\nPassword: ":                 {"Welcome", "Password:"},
+		"Menu\r\n\r\n 1. Push\r\n\r\nOption:": {"Menu\n\n 1. Push", "Option:"},
+		"Code:\n\n  \x1b[0m\n":                {"", "Code:"},
+		"Hello\nEnter your code\n> ":          {"Hello", "Enter your code >"},
+		"\n\n":                                {"", ""},
+		"?":                                   {"", "?"},
+	} {
+		if message, question := splitPrompt(raw); message != want[0] || question != want[1] {
+			t.Errorf("%q: got %q and %q, want %q", raw, message, question, want)
+		}
+	}
+	// However long the rest is, the question survives.
+	message, question := splitPrompt(strings.Repeat("spam and more spam\n", 10000) + "Code:")
+	if question != "Code:" || len([]rune(message)) > maxText {
+		t.Errorf("long prompt: question %q, %d characters before it", question, len([]rune(message)))
 	}
 }
 
@@ -89,29 +114,60 @@ func round(text, want string) testssh.Round {
 	return testssh.Round{Prompts: []testssh.Prompt{{Text: text, Want: want}}}
 }
 
-// The time a person takes doesn't count against the server's limit, but a
-// server that stays silent is still given up on.
-func TestHandshakeLimitExcludesThePerson(t *testing.T) {
-	_, p := server(t, &testssh.SignIn{Rounds: []testssh.Round{round("Code:", "1")}})
+// The time a person takes doesn't count against the server's limit.
+func TestPersonsTimeIsNotTheServers(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	defer c1.Close()
+	wc := watchConn(c1)
+	go wc.Read(make([]byte, 1)) // as the library does while it waits
+	hs := &handshake{ctx: context.Background(), conn: wc, deadline: time.Now().Add(200 * time.Millisecond), personBy: time.Now().Add(time.Minute)}
+	hs.p.Ask = func(context.Context, Round) ([]string, error) {
+		time.Sleep(400 * time.Millisecond)
+		return []string{"1"}, nil
+	}
+	wc.SetDeadline(hs.deadline)
+	if _, err := hs.ask(Round{Questions: []Question{{Prompt: "Code:"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := wc.failure(); err != nil {
+		t.Fatalf("the connection timed out meanwhile: %v", err)
+	}
+	if left := time.Until(hs.deadline); left < 50*time.Second || left > approvalLimit {
+		t.Errorf("%v left for the server", left)
+	}
+}
+
+// Once a sign-in method is under way a server may be silent for longer, but
+// not before, and not for ever.
+func TestSilentServer(t *testing.T) {
+	// Signs in with only 300 ms left for everything before the first method.
+	in := &testssh.SignIn{First: "password", Silence: func() { time.Sleep(700 * time.Millisecond) }}
+	_, p := server(t, in)
+	p.Password = "s3cret-pw"
 	conn, err := net.Dial("tcp", p.Addr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
 	wc := watchConn(conn)
-	hs := &handshake{ctx: context.Background(), conn: wc, deadline: time.Now().Add(300 * time.Millisecond)}
-	hs.p = p
-	hs.p.Ask = func(context.Context, Round) ([]string, error) {
-		time.Sleep(600 * time.Millisecond)
-		return []string{"1"}, nil
-	}
+	hs := &handshake{ctx: context.Background(), p: p, conn: wc, deadline: time.Now().Add(300 * time.Millisecond)}
 	cfg := &ssh.ClientConfig{User: "demo", HostKeyCallback: ssh.InsecureIgnoreHostKey(), AuthCallback: hs.next}
 	wc.SetDeadline(hs.deadline)
 	c, _, _, err := ssh.NewClientConn(wc, p.Addr, cfg)
 	if err != nil {
-		t.Fatalf("a slow person: %v", err)
+		t.Fatalf("approved after a silence: %v", err)
 	}
 	c.Close()
+	if left := time.Until(hs.deadline); left > approvalLimit {
+		t.Errorf("the limit is %v from now", left)
+	}
+
+	// Never approved.
+	p.AnswerLimit = 300 * time.Millisecond
+	if _, err := Dial(context.Background(), p); !errors.Is(err, ErrStalled) {
+		t.Fatalf("never approved: got %v", err)
+	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

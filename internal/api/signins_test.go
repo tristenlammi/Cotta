@@ -142,7 +142,7 @@ func TestSignInQuestion(t *testing.T) {
 		{Name: "\x1b[1mTwo\x07-step", Instruction: "<b>Look</b>\r\n\u202eat your app" + strings.Repeat("!", 5000),
 			Prompts: []testssh.Prompt{{Text: "Co\x00de\n: ", Want: "1"}, {Text: strings.Repeat("x", 5000), Echo: true, Want: "2"}}}}})
 	code, q := h.do("POST", "/api/sessions", map[string]any{"hostId": id, "password": "s3cret-pw"})
-	h.asked(code, q, "Code :", strings.Repeat("x", 299)+"…")
+	h.asked(code, q, "Code :", strings.Repeat("x", 1999)+"…")
 	if q["title"] != "Two-step" || !strings.HasPrefix(q["instruction"].(string), "<b>Look</b>\nat your app!!!") || len([]rune(q["instruction"].(string))) != 2000 {
 		t.Errorf("text not cleaned: %q %q", q["title"], q["instruction"])
 	}
@@ -250,6 +250,101 @@ func TestMessageWhileWaiting(t *testing.T) {
 	if code, body := h.do("POST", "/api/signins/"+q["signin"].(string), map[string]any{"step": q["step"]}); code != http.StatusCreated {
 		t.Fatalf("after the approval: %d %v", code, body)
 	}
+}
+
+// Servers put menus and messages in front of the question in the same prompt.
+func TestPromptsWithSeveralLines(t *testing.T) {
+	menu := "Duo two-factor login for demo\n\nEnter a passcode or select one of the following options:\n\n" +
+		" 1. Duo Push to XXX-XXX-1234\n 2. Duo Push to iPad (iOS)\n 3. Phone call to XXX-XXX-1234\n 4. Phone call to XXX-XXX-9876\n" +
+		" 5. SMS passcodes to XXX-XXX-1234 (next code starts with: 2)\n 6. SMS passcodes to XXX-XXX-9876\n 7. SMS passcodes to XXX-XXX-5555"
+	if len(menu) <= 300 {
+		t.Fatal("the menu is too short for this test")
+	}
+	for name, tc := range map[string]struct {
+		prompt         string
+		echo           bool
+		message, label string // label "" = answered without the person
+	}{
+		"long menu":                 {menu + "\n\nPasscode or option (1-7): ", true, menu, "Passcode or option (1-7):"},
+		"message, then password":    {"Welcome to web-01\nPassword: ", false, "", ""},
+		"expired, then password":    {"Your password has expired\nPassword: ", false, "Your password has expired", "Password:"},
+		"code named, then password": {"Enter your one-time code\nPassword: ", false, "Enter your one-time code", "Password:"},
+		"message, then code":        {"Welcome to web-01\nVerification code: ", false, "Welcome to web-01", "Verification code:"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t)
+			id := h.askingHost("password", &testssh.SignIn{Rounds: []testssh.Round{{Prompts: []testssh.Prompt{{Text: tc.prompt, Echo: tc.echo, Want: "*"}}}}})
+			code, body := h.do("POST", "/api/sessions", map[string]any{"hostId": id})
+			want := "s3cret-pw"
+			if tc.label != "" {
+				h.asked(code, body, tc.label)
+				if got := body["questions"].([]any)[0].(map[string]any)["message"]; got != tc.message {
+					t.Errorf("message: got %q, want %q", got, tc.message)
+				}
+				want = "1"
+				code, body = h.answer(body, "1")
+			}
+			if code != http.StatusCreated {
+				t.Fatalf("got %d %v", code, body)
+			}
+			if got := h.ssh.Answers(); !slices.Equal(got, []string{want}) {
+				t.Errorf("the server received %q, want %q", got, want)
+			}
+		})
+	}
+
+	// The same when the message came in a round of its own.
+	h := newHarness(t)
+	id := h.askingHost("password", &testssh.SignIn{Rounds: []testssh.Round{{Instruction: "Enter your one-time code"}, {Prompts: []testssh.Prompt{{Text: "Password:", Want: "*"}}}}})
+	code, q := h.do("POST", "/api/sessions", map[string]any{"hostId": id})
+	h.asked(code, q, "Password:")
+}
+
+// A server may send a request to a phone without saying so.
+func TestSilentApproval(t *testing.T) {
+	for _, end := range []string{"approved", "cancelled", "locked"} {
+		t.Run(end, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t)
+			approve := make(chan struct{})
+			id := h.askingHost("password", &testssh.SignIn{First: "password", Silence: func() { <-approve }})
+			code, q := h.do("POST", "/api/sessions", map[string]any{"hostId": id})
+			h.asked(code, q)
+			if q["title"] != "" || q["instruction"] != "" || q["server"].(map[string]any)["name"] != "web-01" {
+				t.Errorf("got %v", q)
+			}
+			path := "/api/signins/" + q["signin"].(string)
+			switch end {
+			case "approved":
+				time.AfterFunc(300*time.Millisecond, func() { close(approve) })
+				if code, body := h.do("POST", path, map[string]any{"step": q["step"]}); code != http.StatusCreated {
+					t.Fatalf("after the approval: %d %v", code, body)
+				}
+				return
+			case "cancelled":
+				h.do("DELETE", path, nil)
+			case "locked":
+				h.do("POST", "/api/lock", nil)
+			}
+			close(approve) // too late: nobody is there any more
+			h.nothingLeft()
+		})
+	}
+	t.Run("never approved", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t)
+		h.api.AnswerLimit = 5500 * time.Millisecond // stands in for the 60 seconds
+		approve := make(chan struct{})
+		id := h.askingHost("password", &testssh.SignIn{First: "password", Silence: func() { <-approve }})
+		code, q := h.do("POST", "/api/sessions", map[string]any{"hostId": id})
+		h.asked(code, q)
+		if code, body := h.do("POST", "/api/signins/"+q["signin"].(string), map[string]any{"step": q["step"]}); code != http.StatusBadGateway || body["code"] != "signin_timeout" {
+			t.Errorf("got %d %v", code, body)
+		}
+		close(approve)
+		h.nothingLeft()
+	})
 }
 
 func TestSignInHostKeyFirst(t *testing.T) {

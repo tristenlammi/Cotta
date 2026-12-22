@@ -914,7 +914,8 @@ func (a *API) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := &signin{owner: owner, host: h, addr: h.User + "@" + addr, cols: b.Cols, rows: b.Rows}
-	p.Ask = a.signins.asker(s, signinServer{Name: h.Name, Addr: s.addr})
+	server := signinServer{Name: h.Name, Addr: s.addr}
+	p.Ask, p.Stalled = a.signins.asker(s, server), a.signins.stalled(s, server)
 	a.startSignin(s, func(ctx context.Context) (*ssh.Client, error) { return sshx.Dial(ctx, p) })
 	step, done, err := s.wait(r.Context(), 0, 0)
 	if err != nil { // the browser left before it could learn about this attempt

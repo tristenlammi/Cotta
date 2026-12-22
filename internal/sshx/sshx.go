@@ -45,6 +45,11 @@ type Params struct {
 
 	Ask         Asker         // puts the server's own questions to a person; nil = nobody to ask
 	AnswerLimit time.Duration // how long that person has; 0 = the default
+	// Stalled, if set, is called when the server has been silent for a few
+	// seconds in the middle of signing in, perhaps waiting for an approval on a
+	// phone. It runs on its own goroutine, possibly more than once, and may
+	// come just after the server has spoken again.
+	Stalled func()
 }
 
 // Dial connects and authenticates, enforcing the pinned host key. Nothing is
@@ -132,6 +137,7 @@ func dial(ctx context.Context, p Params, cfg *ssh.ClientConfig) (*ssh.Client, er
 	}
 	conn := watchConn(raw)
 	hs := &handshake{ctx: ctx, p: p, conn: conn, deadline: time.Now().Add(handshakeLimit)}
+	defer hs.quiet()
 	cfg.AuthCallback = hs.next
 	conn.SetDeadline(hs.deadline)
 	unhook := context.AfterFunc(ctx, func() { conn.Close() })
