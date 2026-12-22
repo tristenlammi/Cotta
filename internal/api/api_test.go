@@ -32,9 +32,13 @@ type harness struct {
 	client *http.Client
 	ssh    *testssh.Server
 	mgr    *session.Manager
+	api    *api.API
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T) *harness { return newHarnessAt(t, time.Now) }
+
+// newHarnessAt is newHarness with sign-in running on the given clock.
+func newHarnessAt(t *testing.T, now func() time.Time) *harness {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "cotta.db"))
 	if err != nil {
@@ -42,7 +46,7 @@ func newHarness(t *testing.T) *harness {
 	}
 	v := vault.New(st)
 	mgr := session.NewManager()
-	a := &api.API{Store: st, Vault: v, Auth: auth.New(v, time.Hour), Sessions: mgr, Static: fstest.MapFS{"index.html": {Data: []byte("ok")}}}
+	a := &api.API{Store: st, Vault: v, Auth: auth.NewWithClock(v, time.Hour, now), Sessions: mgr, Static: fstest.MapFS{"index.html": {Data: []byte("ok")}}}
 	srv := httptest.NewServer(a.Handler())
 	sshd, err := testssh.Start("127.0.0.1:0", "demo", "s3cret-pw")
 	if err != nil {
@@ -50,7 +54,7 @@ func newHarness(t *testing.T) *harness {
 	}
 	jar, _ := cookiejar.New(nil)
 	t.Cleanup(func() { mgr.CloseAll(); srv.Close(); sshd.Close(); st.Close() })
-	return &harness{t: t, srv: srv, client: &http.Client{Jar: jar}, ssh: sshd, mgr: mgr}
+	return &harness{t: t, srv: srv, client: &http.Client{Jar: jar}, ssh: sshd, mgr: mgr, api: a}
 }
 
 // do sends a JSON request the way the frontend does and decodes the reply.

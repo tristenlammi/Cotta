@@ -107,7 +107,9 @@ async function api(method, path, body) {
   let data = {};
   try { data = await res.json(); } catch { /* empty or non-JSON body */ }
   if (!res.ok) {
-    if (res.status === 401) boot(); // vault locked or sign-in expired
+    // Vault locked or sign-in expired. Several calls can find out at once;
+    // only the first goes to the unlock screen, so it isn't redrawn mid-typing.
+    if (res.status === 401 && unlocked) { unlocked = false; boot(); }
     throw new ApiError(res.status, data || {});
   }
   return data;
@@ -196,8 +198,26 @@ function gate(mode) {
 }
 
 async function lockVault() {
+  unlocked = false; // boot() sets it again if locking didn't work
   try { await api('POST', '/api/lock'); } catch { /* boot() shows the gate either way */ }
   boot();
+}
+
+// The server locks after a while without real use, and only these reports
+// count as use: its own polling and terminal output don't. Listening on the
+// window in the capture phase also catches events in the terminal and dialogs.
+const ACTIVE_EVERY = 20000; // well under the shortest idle lock, 1 minute
+let activeAt = 0;
+function noteActivity(ev) {
+  if (!ev.isTrusted || !unlocked) return;
+  const now = Date.now();
+  if (now >= activeAt && now - activeAt < ACTIVE_EVERY) return;
+  activeAt = now;
+  api('POST', '/api/active').catch(() => { /* a 401 is handled by api(); otherwise the next use tries again */ });
+}
+// input covers dictation and on-screen keyboards that send no key events.
+for (const type of ['keydown', 'input', 'pointerdown', 'wheel', 'touchstart', 'touchmove', 'drop']) {
+  window.addEventListener(type, noteActivity, { capture: true, passive: true });
 }
 
 // ---------- dialogs ----------

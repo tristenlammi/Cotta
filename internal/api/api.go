@@ -49,6 +49,7 @@ func (a *API) Handler() http.Handler {
 
 	authed := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, a.Auth.Require(h)) }
 	authed("POST /api/lock", a.lock)
+	authed("POST /api/active", a.active)
 	authed("POST /api/parse", a.parse)
 	authed("POST /api/probe", a.probe)
 	authed("GET /api/hosts", a.listHosts)
@@ -173,21 +174,22 @@ func (a *API) unlock(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &b) {
 		return
 	}
-	if ok, wait := a.Auth.AllowAttempt(); !ok {
+	err := a.Auth.TryPassphrase(r.Context(), auth.ClientAddr(r, a.Cloudflare), func() error {
+		return a.Vault.Unlock(b.Passphrase)
+	})
+	var throttled *auth.ThrottledError
+	switch {
+	case errors.As(err, &throttled):
+		wait := throttled.Wait
 		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
 		fail(w, http.StatusTooManyRequests, "throttled", fmt.Sprintf("Too many wrong attempts. Try again in %d min.", int(wait.Minutes())+1))
-		return
-	}
-	switch err := a.Vault.Unlock(b.Passphrase); {
 	case errors.Is(err, vault.ErrWrongPassphrase):
-		a.Auth.RecordFailure()
 		fail(w, http.StatusForbidden, "wrong_passphrase", "That passphrase isn't right.")
 	case errors.Is(err, vault.ErrNotSetUp):
 		fail(w, http.StatusConflict, "not_set_up", "Cotta hasn't been set up yet.")
 	case err != nil:
-		serverError(w, err)
+		serverError(w, err) // also when the browser gave up waiting, though nobody reads it then
 	default:
-		a.Auth.ClearFailures()
 		if err := a.Auth.Login(w, r); err != nil {
 			serverError(w, err)
 			return
@@ -199,6 +201,13 @@ func (a *API) unlock(w http.ResponseWriter, r *http.Request) {
 func (a *API) lock(w http.ResponseWriter, _ *http.Request) {
 	a.Auth.LockAll(w)
 	a.Sessions.DetachAll() // shells keep running; browsers must sign in again
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// active is how the browser reports that someone is typing, clicking or
+// scrolling. Nothing else restarts the idle timer.
+func (a *API) active(w http.ResponseWriter, r *http.Request) {
+	a.Auth.Renew(r)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
