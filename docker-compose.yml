@@ -12,6 +12,11 @@ services:
       COTTA_CF_TEAM_DOMAIN: ${COTTA_CF_TEAM_DOMAIN:-}
       COTTA_CF_AUD: ${COTTA_CF_AUD:-}
       COTTA_IDLE_LOCK: ${COTTA_IDLE_LOCK:-12h}
+      COTTA_HTTPS: ${COTTA_HTTPS:-on}
+      COTTA_HTTPS_NAMES: ${COTTA_HTTPS_NAMES:-}
+      COTTA_HTTPS_DETECTED: ${COTTA_HTTPS_DETECTED:-}
+      COTTA_TLS_CERT: ${COTTA_TLS_CERT:-}
+      COTTA_TLS_KEY: ${COTTA_TLS_KEY:-}
     # Data lives in the data folder next to this file. update.sh makes sure
     # the user below can write to it.
     user: "${COTTA_UID:-65532}:${COTTA_GID:-65532}"
@@ -20,8 +25,13 @@ services:
     # Reachable from your local network by default, at this machine's
     # address. Set COTTA_BIND=127.0.0.1 to answer on this machine only, and
     # do that on any machine that is exposed to the internet.
+    #
+    # Port 8443 in the container answers https:// and sends http:// visitors
+    # there (plain http:// with COTTA_HTTPS=off). The container also answers
+    # plain HTTP on 8080, for the tunnel below. Don't publish that one: a
+    # passphrase sent to it could be read on your network.
     ports:
-      - "${COTTA_BIND:-0.0.0.0}:${COTTA_PORT:-8230}:8080"
+      - "${COTTA_BIND:-0.0.0.0}:${COTTA_PORT:-8230}:8443"
 
   cloudflared:
     image: cloudflare/cloudflared:latest
