@@ -32,6 +32,11 @@ type Server struct {
 	// NoSFTP makes the server refuse file access, like much network gear.
 	NoSFTP bool
 
+	signIn    *SignIn // nil = password or key alone
+	answers   []string
+	passwords int
+	conns     map[net.Conn]bool
+
 	sftp  *sftpWrapper  // wraps InMemHandler with chmod tracking and test hooks
 	files sftp.Handlers // in-memory filesystem shared by all connections
 }
@@ -117,7 +122,7 @@ func Start(addr, user, password string) (*Server, error) {
 		return nil, err
 	}
 	wrap := newSFTPWrapper(sftp.InMemHandler())
-	s := &Server{Addr: ln.Addr().String(), User: user, Password: password, HostKey: signer, ln: ln, sftp: wrap, files: wrap.handlers()}
+	s := &Server{Addr: ln.Addr().String(), User: user, Password: password, HostKey: signer, ln: ln, conns: map[net.Conn]bool{}, sftp: wrap, files: wrap.handlers()}
 	go s.serve()
 	return s, nil
 }
@@ -144,9 +149,20 @@ func (s *Server) serve() {
 }
 
 func (s *Server) handle(conn net.Conn) {
-	defer conn.Close()
+	s.mu.Lock()
+	s.conns[conn] = true
+	s.mu.Unlock()
+	defer func() {
+		conn.Close()
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+	}()
 	cfg := &ssh.ServerConfig{
 		PasswordCallback: func(c ssh.ConnMetadata, pw []byte) (*ssh.Permissions, error) {
+			s.mu.Lock()
+			s.passwords++
+			s.mu.Unlock()
 			if c.User() == s.User && string(pw) == s.Password {
 				return nil, nil
 			}
@@ -165,7 +181,11 @@ func (s *Server) handle(conn net.Conn) {
 	}
 	s.mu.Lock()
 	cfg.AddHostKey(s.HostKey)
+	in := s.signIn
 	s.mu.Unlock()
+	if in != nil {
+		s.askQuestions(cfg, in)
+	}
 	sc, chans, reqs, err := ssh.NewServerConn(conn, cfg)
 	if err != nil {
 		return

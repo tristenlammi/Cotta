@@ -297,6 +297,117 @@ function confirmHostKey(host, info) {
   });
 }
 
+// answerServer shows what a server asks at sign-in, such as a one-time code,
+// in one dialog until the sign-in is over. It resolves with the new session,
+// or null when cancelled, and rejects like api(). All text in a step comes
+// from the server: it is only ever added as text.
+const SIGNIN_PEEK = 3000;
+const SIGNIN_RETRY = 1500;
+const asksForCode = (prompt) => /code|token|\botp\b|\bpin\b|one[- ]?time|verif|authenticat|2fa/i.test(prompt);
+
+function answerServer(first) {
+  const path = '/api/signins/' + first.signin;
+  return new Promise((resolve, reject) => {
+    let over = false, step = 0, waiting = false, timer = 0;
+    const form = h('form', { method: 'dialog' });
+    const dlg = h('dialog', { class: 'signin', 'aria-labelledby': 'signin-title', onclose: () => { if (!over) cancel(); } }, form);
+
+    function finish(settle, value) {
+      over = true;
+      clearTimeout(timer);
+      if (dlg.open) dlg.close();
+      dlg.remove();
+      settle(value);
+    }
+    function cancel() {
+      if (over) return;
+      api('DELETE', path).catch(() => { /* it has ended, or ends by itself soon */ });
+      finish(resolve, null);
+    }
+
+    // send gives the answers to the current step, or without any only waits
+    // for news. A phone may drop the request while its owner is in another
+    // app, so it is repeated; the server ignores answers it already has.
+    async function send(answers) {
+      const at = step;
+      while (!over) {
+        try {
+          const r = await api('POST', path, { step: at, answers });
+          if (over) {
+            // Cancelled just as it succeeded.
+            if (r.id) api('DELETE', '/api/sessions/' + r.id).catch(() => {});
+          } else if (r.signin) show(r);
+          else finish(resolve, r);
+          return;
+        } catch (e) {
+          if (over) return;
+          if (e.code !== 'offline') { finish(reject, e); return; }
+          await new Promise((next) => setTimeout(next, SIGNIN_RETRY));
+        }
+      }
+    }
+
+    // peek notices when the question no longer stands: time ran out, the
+    // server hung up, or the vault was locked.
+    async function peek() {
+      const at = step;
+      let stale = false;
+      try {
+        const r = await api('GET', path);
+        stale = r.done || r.step !== at;
+      } catch (e) { stale = e.code !== 'offline'; }
+      if (over || waiting || step !== at) return;
+      if (stale) { waiting = true; send(); } else timer = setTimeout(peek, SIGNIN_PEEK);
+    }
+
+    function show(r) {
+      const asks = r.questions.length > 0;
+      if (!asks && waiting && r.step === step && !r.instruction) { send(); return; }
+      clearTimeout(timer);
+      step = r.step;
+      waiting = !asks;
+      const fields = r.questions.map((q) => h('input', {
+        class: 'input', type: q.echo ? 'text' : 'password',
+        autocomplete: asksForCode(q.prompt) ? 'one-time-code' : 'off',
+        autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
+      }));
+      const status = h('p', { class: 'muted', role: 'status' }, asks ? 'Your answer goes straight to the server. Cotta doesn\'t save it.' : 'Waiting for the server…');
+      const submit = asks && h('button', { class: 'btn primary', type: 'submit' }, 'Continue');
+      form.onsubmit = (ev) => {
+        ev.preventDefault();
+        if (waiting) return;
+        waiting = true;
+        clearTimeout(timer);
+        const answers = fields.map((f) => f.value);
+        for (const f of fields) f.disabled = true;
+        submit.disabled = true;
+        status.textContent = 'Waiting for the server…';
+        send(answers);
+      };
+      form.replaceChildren(...[
+        h('h2', { id: 'signin-title' }, `Sign in to ${r.server.name}`),
+        h('p', { class: 'mono muted signin-addr' }, r.server.addr),
+        r.again && h('p', { class: 'error', role: 'alert' }, 'The server didn\'t accept that and is asking again.'),
+        (r.title || r.instruction) && h('div', { class: 'check' },
+          h('span', {}, 'Message from the server'),
+          r.title && h('strong', {}, r.title),
+          r.instruction && h('p', { class: 'signin-text' }, r.instruction)),
+        ...fields.map((f, i) => h('label', { class: 'field' }, h('span', {}, r.questions[i].prompt || 'Answer'), f)),
+        status,
+        h('div', { class: 'dialog-actions' }, h('button', { class: 'btn quiet', type: 'button', onclick: cancel }, 'Cancel'), submit),
+      ].filter(Boolean));
+      if (!dlg.open) { document.body.append(dlg); dlg.showModal(); }
+      if (asks) {
+        fields[0].focus();
+        timer = setTimeout(peek, SIGNIN_PEEK);
+      } else {
+        send();
+      }
+    }
+    show(first);
+  });
+}
+
 // ---------- connecting ----------
 
 function estimateSize() {
@@ -307,7 +418,9 @@ function estimateSize() {
 // files is true.
 async function connect(host, password, files = false) {
   try {
-    const s = await api('POST', '/api/sessions', { hostId: host.id, password, ...estimateSize() });
+    let s = await api('POST', '/api/sessions', { hostId: host.id, password, ...estimateSize() });
+    if (s.signin) s = await answerServer(s);
+    if (!s) return; // cancelled
     createdHere.add(s.id);
     location.hash = '#/s/' + s.id + (files ? '/files' : '');
   } catch (e) {

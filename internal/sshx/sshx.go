@@ -39,11 +39,17 @@ func (e *HostKeyError) Error() string {
 type Params struct {
 	Addr      string
 	User      string
-	Auth      []ssh.AuthMethod
-	PinnedKey string // authorized_keys format; "" = nothing trusted yet
+	Key       ssh.AuthMethod // from KeyAuth, or nil
+	Password  string         // "" = none known
+	PinnedKey string         // authorized_keys format; "" = nothing trusted yet
+
+	Ask         Asker         // puts the server's own questions to a person; nil = nobody to ask
+	AnswerLimit time.Duration // how long that person has; 0 = the default
 }
 
-// Dial connects and authenticates, enforcing the pinned host key.
+// Dial connects and authenticates, enforcing the pinned host key. Nothing is
+// asked or answered before that key has been checked. When ctx ends, so does
+// the attempt.
 func Dial(ctx context.Context, p Params) (*ssh.Client, error) {
 	var pinned ssh.PublicKey
 	if p.PinnedKey != "" {
@@ -56,7 +62,6 @@ func Dial(ctx context.Context, p Params) (*ssh.Client, error) {
 	var hkErr *HostKeyError
 	cfg := &ssh.ClientConfig{
 		User:    p.User,
-		Auth:    p.Auth,
 		Timeout: dialTimeout,
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			if pinned != nil && bytes.Equal(pinned.Marshal(), key.Marshal()) {
@@ -71,7 +76,7 @@ func Dial(ctx context.Context, p Params) (*ssh.Client, error) {
 		// keys offers the one we know.
 		cfg.HostKeyAlgorithms = algorithmsFor(pinned.Type())
 	}
-	client, err := dial(ctx, p.Addr, cfg)
+	client, err := dial(ctx, p, cfg)
 	if err == nil {
 		return client, nil
 	}
@@ -119,17 +124,25 @@ func Probe(ctx context.Context, addr string) (ssh.PublicKey, time.Duration, erro
 	return got, latency, nil
 }
 
-func dial(ctx context.Context, addr string, cfg *ssh.ClientConfig) (*ssh.Client, error) {
+func dial(ctx context.Context, p Params, cfg *ssh.ClientConfig) (*ssh.Client, error) {
 	d := net.Dialer{Timeout: dialTimeout}
-	conn, err := d.DialContext(ctx, "tcp", addr)
+	raw, err := d.DialContext(ctx, "tcp", p.Addr)
 	if err != nil {
 		return nil, err
 	}
-	conn.SetDeadline(time.Now().Add(2 * dialTimeout))
-	c, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+	conn := watchConn(raw)
+	hs := &handshake{ctx: ctx, p: p, conn: conn, deadline: time.Now().Add(handshakeLimit)}
+	cfg.AuthCallback = hs.next
+	conn.SetDeadline(hs.deadline)
+	unhook := context.AfterFunc(ctx, func() { conn.Close() })
+	c, chans, reqs, err := ssh.NewClientConn(conn, p.Addr, cfg)
+	if !unhook() { // ctx ended
+		conn.Close()
+		return nil, context.Cause(ctx)
+	}
 	if err != nil {
 		conn.Close()
-		return nil, err
+		return nil, hs.explain(err)
 	}
 	conn.SetDeadline(time.Time{})
 	return ssh.NewClient(c, chans, reqs), nil
@@ -167,22 +180,7 @@ func Fingerprint(authorizedKey string) (fingerprint, keyType string) {
 
 // IsAuthFailure reports whether err is the server rejecting our credentials.
 func IsAuthFailure(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "unable to authenticate")
-}
-
-// PasswordAuth offers a password both directly and through
-// keyboard-interactive, which many PAM setups require instead.
-func PasswordAuth(password string) []ssh.AuthMethod {
-	return []ssh.AuthMethod{
-		ssh.Password(password),
-		ssh.KeyboardInteractive(func(_, _ string, questions []string, _ []bool) ([]string, error) {
-			answers := make([]string, len(questions))
-			for i := range answers {
-				answers[i] = password
-			}
-			return answers, nil
-		}),
-	}
+	return errors.Is(err, ErrRejected)
 }
 
 // ---- private keys ----
