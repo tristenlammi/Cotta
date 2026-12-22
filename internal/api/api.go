@@ -379,6 +379,7 @@ type hostJSON struct {
 	Trusted     bool       `json:"trusted"`
 	Fingerprint string     `json:"fingerprint,omitempty"`
 	LastUsedAt  *time.Time `json:"lastUsedAt"`
+	Group       string     `json:"group"`
 }
 
 func toHostJSON(h *store.Host) hostJSON {
@@ -387,6 +388,7 @@ func toHostJSON(h *store.Host) hostJSON {
 		ID: h.ID, Name: h.Name, User: h.User, Host: h.Host, Port: h.Port,
 		AuthType: h.AuthType, KeyID: h.KeyID, HasPassword: len(h.PasswordEnc) > 0,
 		Trusted: h.HostKey != "", Fingerprint: fp, LastUsedAt: h.LastUsedAt,
+		Group: h.Group,
 	}
 }
 
@@ -399,6 +401,7 @@ type hostInput struct {
 	KeyID    *int64 `json:"keyId"`
 	Password string `json:"password"` // empty on update = keep the stored one
 	HostKey  string `json:"hostKey"`  // key the user saw and chose to trust
+	Group    string `json:"group"`
 }
 
 // apply validates in and copies it onto h. It returns a user-facing message
@@ -425,6 +428,7 @@ func (a *API) apply(h *store.Host, in *hostInput) (string, error) {
 	}
 	hostChanged := h.Host != in.Host || h.Port != in.Port
 	h.Name, h.User, h.Host, h.Port = in.Name, in.User, in.Host, in.Port
+	h.Group = strings.TrimSpace(in.Group)
 
 	switch in.AuthType {
 	case "key":

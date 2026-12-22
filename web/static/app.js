@@ -20,6 +20,7 @@ const ICONS = {
   shield: '<path d="M10 2.5L4 5v4.5c0 4 2.6 6.8 6 8 3.4-1.2 6-4 6-8V5l-6-2.5z"/>',
   left: '<path d="M12 5l-5 5 5 5"/>', right: '<path d="M8 5l5 5-5 5"/>',
   up: '<path d="M5 12l5-5 5 5"/>', down: '<path d="M5 8l5 5 5-5"/>',
+  search: '<circle cx="9" cy="9" r="5.5"/><path d="M13.2 13.2L17 17"/>',
 };
 
 function icon(name) {
@@ -397,13 +398,92 @@ function shell(active, main) {
       h('a', { href: '#/keys', 'aria-current': active === 'keys' ? 'page' : null }, icon('key'), 'Keys')));
 }
 
+// ---------- groups and search ----------
+// A server is in one group or none. A group exists only as long as a server
+// names it, so the list of groups is always worked out from the servers.
+
+const groupKey = (name) => (name || '').toLowerCase();
+
+// groupsOf returns [{ key, name, hosts }] in name order, with the servers in no
+// group (key '') last. Servers keep the order the server sent them in.
+function groupsOf(hosts) {
+  const byKey = new Map();
+  for (const x of hosts) {
+    const key = groupKey(x.group);
+    if (!byKey.has(key)) byKey.set(key, { key, name: x.group || '', hosts: [] });
+    byKey.get(key).hosts.push(x);
+  }
+  return [...byKey.values()].sort((a, b) =>
+    (!a.key - !b.key) || a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }));
+}
+
+const searchTerms = (q) => q.toLowerCase().split(/\s+/).filter(Boolean);
+
+// Every word typed has to appear in the name, address, user name or group.
+function matches(x, terms) {
+  const text = [x.name, addrOf(x), x.host, x.user, x.group || ''].join('\n').toLowerCase();
+  return terms.every((t) => text.includes(t));
+}
+
+// marked returns text with the parts that match the search wrapped in <mark>.
+function marked(text, terms) {
+  const low = text.toLowerCase();
+  // Lower-casing a few letters changes the length, which would shift the marks.
+  if (!terms.length || low.length !== text.length) return text;
+  const hit = new Array(text.length).fill(false);
+  for (const t of terms) {
+    for (let i = low.indexOf(t); i !== -1; i = low.indexOf(t, i + 1)) hit.fill(true, i, i + t.length);
+  }
+  const out = [];
+  for (let i = 0, j = 1; j <= text.length; j++) {
+    if (j < text.length && hit[j] === hit[i]) continue;
+    out.push(hit[i] ? h('mark', {}, text.slice(i, j)) : text.slice(i, j));
+    i = j;
+  }
+  return out;
+}
+
+// Which groups are folded is remembered in this browser.
+const folded = new Set((() => {
+  try { return [].concat(JSON.parse(localStorage.getItem('cotta-folded')) || []); } catch { return []; }
+})());
+function setFolded(key, on) {
+  if (on) folded.add(key); else folded.delete(key);
+  try { localStorage.setItem('cotta-folded', JSON.stringify([...folded])); } catch { /* still applies for this visit */ }
+}
+
 // ---------- home ----------
 
 async function homeView() {
   const quickInput = h('input', { id: 'qc', type: 'text', placeholder: coarse ? 'Paste user@host or an IP' : 'Paste anything — user@host, an ssh command, or just an IP', autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false' });
   const quickErr = h('p', { class: 'error', role: 'alert' });
   const runningBox = h('div');
-  const hostsBox = h('div', { class: 'section' });
+
+  // The head of "All servers" is built once and only the list under it is
+  // repainted, so a refresh never touches what is being typed.
+  const search = h('input', {
+    id: 'find', type: 'search', placeholder: coarse || matchMedia('(max-width: 760px)').matches ? 'Search your servers' : 'Search name, address, user or group',
+    autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', enterkeyhint: 'go',
+    'aria-describedby': 'find-status', 'aria-controls': 'server-list',
+    oninput: () => onSearch(),
+    onkeydown: (ev) => {
+      if (ev.key === 'Escape' && search.value) { ev.preventDefault(); clearSearch(); }
+      if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); openOnly(); }
+    },
+  });
+  const clearBtn = h('button', { class: 'find-clear', type: 'button', 'aria-label': 'Clear search', onclick: () => clearSearch() }, icon('close'));
+  const finder = h('div', { class: 'find', role: 'search' },
+    h('label', { class: 'sr', for: 'find' }, 'Search servers'), icon('search'), search,
+    h('kbd', { 'aria-hidden': 'true', title: 'Press / to search' }, '/'), clearBtn);
+  const total = h('span', { class: 'total' });
+  const status = h('p', { class: 'find-status', id: 'find-status', role: 'status' });
+  const list = h('div', { class: 'server-list', id: 'server-list' });
+  const hostsBox = h('section', { class: 'section servers', 'aria-labelledby': 'servers-title' },
+    h('div', { class: 'section-head servers-head' },
+      h('div', { class: 'servers-title' }, h('h2', { id: 'servers-title' }, 'All servers'), total),
+      finder,
+      h('button', { class: 'btn outline', type: 'button', onclick: () => openHostDialog({ onSaved: saved }) }, icon('plus'), 'Add server')),
+    status, list);
 
   const quick = h('form', {
     class: 'quick',
@@ -411,12 +491,12 @@ async function homeView() {
       ev.preventDefault();
       quickErr.textContent = '';
       const text = quickInput.value.trim();
-      if (!text) return openHostDialog({ onSaved: load });
+      if (!text) return openHostDialog({ onSaved: saved });
       try {
         const p = await api('POST', '/api/parse', { text });
         const match = state.hosts.find((x) => x.host.toLowerCase() === p.host.toLowerCase() && x.port === p.port && (!p.user || x.user === p.user));
         if (match) { quickInput.value = ''; return connect(match); }
-        openHostDialog({ prefill: p, pasted: text, onSaved: load });
+        openHostDialog({ prefill: p, pasted: text, onSaved: saved });
       } catch (e) { quickErr.textContent = e.message; }
     },
   }, h('label', { class: 'sr', for: 'qc' }, 'Quick connect'), quickInput, h('button', { class: 'btn primary', type: 'submit' }, 'Connect'));
@@ -425,8 +505,149 @@ async function homeView() {
     h('section', { class: 'section' }, h('h1', { class: 'title' }, 'Where to?'), quick, quickErr),
     runningBox, hostsBox);
 
+  const liveSessions = () => new Map(state.sessions.map((s) => [s.hostId, s]));
+
+  function card(x, s, terms) {
+    const nameId = `host-${x.id}-name`;
+    // data-focus finds the same control again after a repaint.
+    const btn = (role, attrs, ...children) => h(attrs.href ? 'a' : 'button',
+      { type: attrs.href ? null : 'button', 'data-focus': `host-${x.id}-${role}`, 'aria-describedby': nameId, ...attrs }, ...children);
+    return h('article', { class: 'card', 'aria-labelledby': nameId },
+      h('div', { class: 'card-head' },
+        h('div', { class: 'tile', 'aria-hidden': 'true' }, initials(x.name)),
+        h('div', { class: 'card-text' },
+          h('strong', { id: nameId, title: x.name }, marked(x.name, terms)),
+          h('span', { class: 'mono', title: addrOf(x) }, marked(addrOf(x), terms)))),
+      h('div', { class: 'card-meta' + (s ? ' running' : '') }, s ? 'Session running' : timeAgo(x.lastUsedAt)),
+      h('div', { class: 'card-actions' },
+        s
+          ? btn('go', { class: 'btn primary', href: '#/s/' + s.id }, 'Resume')
+          : btn('go', { class: 'btn primary', onclick: (ev) => withBusy(ev.currentTarget, 'Connecting…', () => connect(x)) }, 'Connect'),
+        s
+          ? btn('files', { class: 'btn', href: '#/s/' + s.id + '/files' }, 'Files')
+          : btn('files', { class: 'btn', onclick: (ev) => withBusy(ev.currentTarget, 'Opening…', () => connect(x, undefined, true)) }, 'Files'),
+        h('button', { class: 'btn icon-only', type: 'button', 'data-focus': `host-${x.id}-edit`, 'aria-label': `Edit ${x.name}`, onclick: () => openHostDialog({ host: x, onSaved: saved }) }, icon('edit'))));
+  }
+
+  function groupSection(g, i, live, terms) {
+    const title = g.key ? g.name : 'No group';
+    const searching = terms.length > 0;
+    // A search shows what it found, folded or not.
+    const open = searching || !folded.has(g.key);
+    const running = g.hosts.filter((x) => live.has(x.id)).length;
+    const label = [
+      !searching && icon(open ? 'down' : 'right'),
+      h('span', { class: 'group-name', title }, marked(title, g.key ? terms : [])),
+      h('span', { class: 'group-count' }, String(g.hosts.length), h('span', { class: 'sr' }, g.hosts.length === 1 ? ' server' : ' servers')),
+      running > 0 && h('span', { class: 'pill' }, `${running} running`),
+      !open && h('span', { class: 'group-peek', 'aria-hidden': 'true' }, g.hosts.map((x) => x.name).join(' · ')),
+    ];
+    const bodyId = `group-${i}`;
+    return h('section', { class: 'group' + (open ? '' : ' folded'), 'aria-label': title },
+      h('h3', {}, searching
+        ? h('span', { class: 'group-toggle' }, label)
+        : h('button', {
+          class: 'group-toggle', type: 'button', 'aria-expanded': String(open), 'aria-controls': bodyId, 'data-focus': 'group-' + g.key,
+          onclick: () => { setFolded(g.key, open); paintList(); },
+        }, label)),
+      h('div', { class: 'grid', id: bodyId, hidden: !open }, open && g.hosts.map((x) => card(x, live.get(x.id), terms))));
+  }
+
+  const found = () => {
+    const terms = searchTerms(search.value);
+    return { terms, hosts: state.hosts.filter((x) => matches(x, terms)) };
+  };
+
+  // keepFocus runs a repaint and puts the cursor back on the same control.
+  function keepFocus(fn) {
+    const key = document.activeElement?.dataset?.focus;
+    fn();
+    if (key) main.querySelector(`[data-focus="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+  }
+
+  function paintList() {
+    keepFocus(() => {
+      const live = liveSessions();
+      const { terms, hosts } = found();
+      const searching = terms.length > 0;
+      const grouped = state.hosts.some((x) => x.group);
+      const n = state.hosts.length;
+      total.textContent = n > 1 ? String(n) : '';
+      finder.hidden = n < 2 && !search.value;
+      finder.classList.toggle('active', !!search.value);
+      let says = '';
+      if (searching && hosts.length) {
+        says = `${hosts.length} of ${n} servers`;
+        if (hosts.length === 1) says += ` · Press Enter to ${live.has(hosts[0].id) ? 'resume' : 'connect to'} ${hosts[0].name}`;
+      } else if (searching) says = 'No servers found';
+      if (status.textContent !== says) status.textContent = says;
+      status.classList.toggle('sr', !says || !hosts.length);
+
+      let body;
+      if (!n) {
+        body = h('div', { class: 'empty' }, h('strong', {}, 'No servers yet'),
+          h('span', {}, 'Paste an address or an ssh command above and Cotta will fill in the rest.'));
+      } else if (!hosts.length) {
+        body = h('div', { class: 'empty' }, h('strong', {}, `Nothing matches “${search.value.trim()}”`),
+          h('span', {}, 'Search looks at names, addresses, user names and groups. To connect somewhere new, use quick connect at the top.'),
+          h('button', { class: 'btn outline', type: 'button', onclick: () => clearSearch() }, 'Clear search'));
+      } else if (grouped) {
+        body = groupsOf(hosts).map((g, i) => groupSection(g, i, live, terms));
+      } else {
+        body = h('div', { class: 'grid' }, hosts.map((x) => card(x, live.get(x.id), terms)));
+      }
+      list.replaceChildren(...[].concat(body));
+    });
+  }
+
+  function onSearch() {
+    // Scrolled far down the list: bring the results up under the search field.
+    const scrolledPast = hostsBox.getBoundingClientRect().top < 0;
+    hostsBox.classList.toggle('pinned', !!search.value && (scrolledPast || hostsBox.classList.contains('pinned')));
+    paintList();
+    if (scrolledPast) hostsBox.scrollIntoView();
+  }
+
+  function clearSearch() {
+    search.value = '';
+    onSearch();
+    search.focus();
+  }
+
+  let opening = false;
+  async function openOnly() {
+    const { terms, hosts } = found();
+    if (!terms.length || hosts.length !== 1 || opening) return;
+    const s = liveSessions().get(hosts[0].id);
+    if (s) { location.hash = '#/s/' + s.id; return; }
+    opening = true;
+    status.textContent = `Connecting to ${hosts[0].name}…`;
+    try { await connect(hosts[0]); } finally { opening = false; if (alive) paintList(); }
+  }
+
+  // "/" jumps to the search field from anywhere on the page.
+  const slash = (ev) => {
+    if (ev.key !== '/' || ev.ctrlKey || ev.metaKey || ev.altKey || finder.hidden) return;
+    if (ev.target.closest('input, textarea, select, dialog')) return;
+    ev.preventDefault();
+    search.focus();
+  };
+  window.addEventListener('keydown', slash);
+
+  // A server just added or edited is not left hidden in a folded group.
+  async function saved(x) {
+    if (x) setFolded(groupKey(x.group), false);
+    await load();
+    paintList();
+  }
+
   function paint() {
-    const live = new Map(state.sessions.map((s) => [s.hostId, s]));
+    keepFocus(() => { paintRunning(); paintList(); });
+    const count = document.querySelector('.sidebar .count');
+    if (count) count.textContent = String(state.hosts.length || '');
+  }
+
+  function paintRunning() {
     runningBox.replaceChildren(...(state.sessions.length ? [h('section', { class: 'section', 'aria-label': 'Still running' },
       h('div', { class: 'section-head' }, h('h2', {}, 'Still running'),
         h('span', { class: 'sub' }, `${state.sessions.length} ${state.sessions.length === 1 ? 'session' : 'sessions'} kept alive on your Cotta server`)),
@@ -436,34 +657,9 @@ async function homeView() {
             h('div', { class: 'tile' }, initials(s.name)),
             h('div', { class: 'card-text' }, h('strong', {}, s.name),
               h('span', {}, `${s.attached ? 'Open' : 'Left open'} on ${s.lastDevice} · running ${runningFor(s.startedAt)}`)),
-            h('a', { class: 'btn primary', href: '#/s/' + s.id }, 'Resume'),
-            h('button', { class: 'btn', type: 'button', onclick: () => endSession(s).then(load) }, 'End')),
+            h('a', { class: 'btn primary', href: '#/s/' + s.id, 'data-focus': `run-${s.id}-resume` }, 'Resume'),
+            h('button', { class: 'btn', type: 'button', 'data-focus': `run-${s.id}-end`, onclick: () => endSession(s).then(load) }, 'End')),
           h('div', { class: 'lastline' }, s.lastLine || ' ')))))] : []));
-
-    hostsBox.replaceChildren(
-      h('div', { class: 'section-head' }, h('h2', {}, 'All servers'),
-        h('button', { class: 'btn outline', type: 'button', onclick: () => openHostDialog({ onSaved: load }) }, icon('plus'), 'Add server')),
-      state.hosts.length
-        ? h('div', { class: 'grid' }, state.hosts.map((x) => {
-          const s = live.get(x.id);
-          const go = s
-            ? h('a', { class: 'btn primary', href: '#/s/' + s.id }, 'Resume')
-            : h('button', { class: 'btn primary', type: 'button', onclick: (ev) => withBusy(ev.currentTarget, 'Connecting…', () => connect(x)) }, 'Connect');
-          return h('article', { class: 'card' },
-            h('div', { class: 'card-head' },
-              h('div', { class: 'tile' }, initials(x.name)),
-              h('div', { class: 'card-text' }, h('strong', {}, x.name), h('span', { class: 'mono' }, addrOf(x)))),
-            h('div', { class: 'card-meta' }, s ? 'Session running' : timeAgo(x.lastUsedAt)),
-            h('div', { class: 'card-actions' }, go,
-              s
-                ? h('a', { class: 'btn', href: '#/s/' + s.id + '/files' }, 'Files')
-                : h('button', { class: 'btn', type: 'button', onclick: (ev) => withBusy(ev.currentTarget, 'Opening…', () => connect(x, undefined, true)) }, 'Files'),
-              h('button', { class: 'btn icon-only', type: 'button', 'aria-label': `Edit ${x.name}`, onclick: () => openHostDialog({ host: x, onSaved: load }) }, icon('edit'))));
-        }))
-        : h('div', { class: 'empty' }, h('strong', {}, 'No servers yet'),
-          h('span', {}, 'Paste an address or an ssh command above and Cotta will fill in the rest.')));
-    const count = document.querySelector('.sidebar .count');
-    if (count) count.textContent = String(state.hosts.length || '');
   }
 
   let alive = true, painted = '';
@@ -480,10 +676,11 @@ async function homeView() {
     } catch { /* 401 is handled by api(); other errors retry on the next tick */ }
   }
   const timer = setInterval(load, 5000);
-  mount(shell('home', main), { destroy() { alive = false; clearInterval(timer); } });
+  mount(shell('home', main), { destroy() { alive = false; clearInterval(timer); window.removeEventListener('keydown', slash); } });
   paint();
   await load();
-  if (!coarse) quickInput.focus();
+  // Unless the person has started on something else meanwhile.
+  if (!coarse && alive && document.activeElement === document.body) quickInput.focus();
 }
 
 async function endSession(s) {
@@ -525,6 +722,22 @@ async function openHostDialog({ host = null, prefill = null, pasted = '', onSave
   const err = h('p', { class: 'error', role: 'alert' });
   const saveBtn = h('button', { class: 'btn quiet', type: 'button', onclick: () => submit(false) }, 'Save');
   const goBtn = h('button', { class: 'btn primary', type: 'submit' }, 'Save & connect');
+
+  const groupNames = groupsOf(state.hosts).filter((g) => g.key).map((g) => g.name);
+  const group = h('input', { id: 'host-group', class: 'input', type: 'text', value: v.group || '', maxlength: 60, placeholder: 'None', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'host-group-hint', oninput: () => paintChips() });
+  // Existing groups, one press each. Pressing the chosen one takes it off.
+  const chips = groupNames.map((n) => h('button', {
+    class: 'chip', type: 'button',
+    onclick: () => { group.value = groupKey(group.value.trim()) === groupKey(n) ? '' : n; paintChips(); },
+  }, n));
+  const paintChips = () => chips.forEach((c, i) => c.setAttribute('aria-pressed', String(groupKey(group.value.trim()) === groupKey(groupNames[i]))));
+  paintChips();
+  // Typing an existing group in other capitals joins it rather than starting a
+  // twin, unless this server is the only one in it and is renaming it.
+  const chosenGroup = () => {
+    const typed = group.value.trim().replace(/\s+/g, ' ');
+    return state.hosts.find((x) => x.id !== host?.id && groupKey(x.group) === groupKey(typed))?.group ?? typed;
+  };
 
   function syncAuth() {
     keySel.style.display = rKey.checked ? '' : 'none';
@@ -609,12 +822,13 @@ async function openHostDialog({ host = null, prefill = null, pasted = '', onSave
       name: name.value, user: user.value, host: hostIn.value, port: Number(port.value) || 0,
       authType, keyId: authType === 'key' ? Number(keySel.value) : null, password: password.value,
       hostKey: trustState() === 'new' || trustState() === 'changed' ? probe.hostKey : '',
+      group: chosenGroup(),
     };
     saveBtn.disabled = goBtn.disabled = true;
     try {
       const saved = isNew ? await api('POST', '/api/hosts', body) : await api('PUT', '/api/hosts/' + host.id, body);
       dlg.close();
-      await onSaved();
+      await onSaved(saved);
       if (thenConnect) connect(saved);
     } catch (e) {
       err.textContent = e.message;
@@ -637,6 +851,11 @@ async function openHostDialog({ host = null, prefill = null, pasted = '', onSave
       h('label', { class: 'choice' }, rAsk, h('b', {}, 'Ask each time'), h('small', {}, 'nothing saved'))),
     check,
     h('label', { class: 'field' }, h('span', {}, 'Name'), name),
+    h('div', { class: 'field' },
+      h('span', {}, h('label', { for: 'host-group' }, 'Group'), ' (optional)'),
+      group,
+      chips.length > 0 && h('div', { class: 'chips', role: 'group', 'aria-label': 'Existing groups' }, chips),
+      h('small', { class: 'field-hint', id: 'host-group-hint' }, chips.length ? 'Pick one, or type a new name. Leave empty for no group.' : 'Type a name to start a group, such as Home or Work.')),
     err,
     h('div', { class: 'dialog-actions' },
       !isNew && h('button', {
