@@ -4,3 +4,4 @@ data
 *.exe
 README.md
 docker-compose.yml
+e2e

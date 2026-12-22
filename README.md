@@ -183,6 +183,15 @@ go test ./...
 
 `go run ./cmd/devsshd` starts a fake SSH server on `127.0.0.1:2222` for trying the UI without a real machine. `go run ./cmd/devsshd 127.0.0.1:2222 code` makes it ask for a one-time code as well.
 
+Browser tests live in `e2e/`. They build Cotta from your checkout and run it in Chromium against throwaway data and the fake SSH server. They need Go and Node, and take a little over a minute because the idle lock is tested for real:
+
+```bash
+cd e2e
+npm ci
+npx playwright install chromium
+npm test
+```
+
 ## Licence
 
 MIT — see [LICENSE](LICENSE).
