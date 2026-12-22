@@ -37,6 +37,12 @@ type API struct {
 	Sessions   *session.Manager
 	Static     fs.FS
 	Cloudflare bool
+
+	// AnswerLimit is how long a person has to answer a server's sign-in
+	// questions; 0 = the default. Tests shorten it.
+	AnswerLimit time.Duration
+
+	signins signins
 }
 
 const (
@@ -76,6 +82,9 @@ func (a *API) Handler() http.Handler {
 	authed("POST /api/sessions", a.createSession)
 	authed("DELETE /api/sessions/{id}", a.endSession)
 	authed("GET /api/sessions/{id}/ws", a.attach)
+	authed("GET /api/signins/{id}", a.peekSignin)
+	authed("POST /api/signins/{id}", a.continueSignin)
+	authed("DELETE /api/signins/{id}", a.cancelSignin)
 	a.registerFiles(authed)
 
 	mux.Handle("/", http.FileServerFS(a.Static))
@@ -266,6 +275,7 @@ func (a *API) changePassphrase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	keep, err := a.Auth.KeepOnly(w, r)
+	a.signins.endExcept(keep)
 	if err != nil {
 		a.Sessions.DetachAll()
 		serverError(w, err)
@@ -297,6 +307,7 @@ func (a *API) backup(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) lock(w http.ResponseWriter, _ *http.Request) {
 	a.Auth.LockAll(w)
+	a.signins.endExcept(nil)
 	a.Sessions.DetachAll() // shells keep running; browsers must sign in again
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -364,7 +375,7 @@ func friendlyNetError(err error) string {
 	case strings.Contains(msg, "no route") || strings.Contains(msg, "unreachable"):
 		return "Your Cotta server has no network route to that address."
 	}
-	return "Couldn't connect: " + msg
+	return "Couldn't connect: " + sshx.CleanText(msg, 300, false) // may quote the server
 }
 
 // ---- hosts ----
@@ -860,7 +871,8 @@ func (a *API) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var methods []ssh.AuthMethod
+	addr := net.JoinHostPort(h.Host, strconv.Itoa(h.Port))
+	p := sshx.Params{Addr: addr, User: h.User, PinnedKey: h.HostKey, AnswerLimit: a.AnswerLimit}
 	switch h.AuthType {
 	case "key":
 		if h.KeyID == nil {
@@ -877,62 +889,40 @@ func (a *API) createSession(w http.ResponseWriter, r *http.Request) {
 			serverError(w, err)
 			return
 		}
-		m, err := sshx.KeyAuth(pemBytes)
-		if err != nil {
+		if p.Key, err = sshx.KeyAuth(pemBytes); err != nil {
 			serverError(w, err)
 			return
 		}
-		methods = []ssh.AuthMethod{m}
 	case "password":
 		pw, err := a.Vault.Decrypt(purposePassword, h.PasswordEnc)
 		if err != nil {
 			serverError(w, err)
 			return
 		}
-		methods = sshx.PasswordAuth(string(pw))
+		p.Password = string(pw)
 	default: // ask
 		if b.Password == "" {
 			fail(w, http.StatusUnprocessableEntity, "password_required", "Enter the password for "+h.User+"@"+h.Host+".")
 			return
 		}
-		methods = sshx.PasswordAuth(b.Password)
+		p.Password = b.Password
 	}
 
-	addr := net.JoinHostPort(h.Host, strconv.Itoa(h.Port))
-	client, err := sshx.Dial(r.Context(), sshx.Params{Addr: addr, User: h.User, Auth: methods, PinnedKey: h.HostKey})
-	var hk *sshx.HostKeyError
-	switch {
-	case errors.As(err, &hk):
-		code := "hostkey_unknown"
-		if hk.Changed {
-			code = "hostkey_changed"
-		}
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"code": code, "error": hk.Error(),
-			"fingerprint": hk.Fingerprint, "keyType": hk.KeyType,
-			"pinnedFingerprint": hk.PinnedFingerprint, "hostKey": hk.Offered,
-		})
-		return
-	case sshx.IsAuthFailure(err):
-		msg := "The server didn't accept that " + map[string]string{"key": "key", "password": "password", "ask": "password"}[h.AuthType] + "."
-		fail(w, http.StatusUnprocessableEntity, "auth_failed", msg)
-		return
-	case err != nil:
-		fail(w, http.StatusBadGateway, "unreachable", friendlyNetError(err))
+	owner := a.Auth.Session(r)
+	if owner == nil { // locked since the request came in
+		fail(w, http.StatusUnauthorized, "locked", "Locked. Sign in again.")
 		return
 	}
-
-	s, err := a.Sessions.Start(client, h.ID, h.Name, h.User+"@"+addr, device(r), b.Cols, b.Rows)
-	if errors.Is(err, session.ErrTooMany) {
-		fail(w, http.StatusConflict, "too_many", err.Error())
+	s := &signin{owner: owner, host: h, addr: h.User + "@" + addr, cols: b.Cols, rows: b.Rows}
+	server := signinServer{Name: h.Name, Addr: s.addr}
+	p.Ask, p.Stalled = a.signins.asker(s, server), a.signins.stalled(s, server)
+	a.startSignin(s, func(ctx context.Context) (*ssh.Client, error) { return sshx.Dial(ctx, p) })
+	step, done, err := s.wait(r.Context(), 0, 0)
+	if err != nil { // the browser left before it could learn about this attempt
+		a.signins.end(s, errSigninGone)
 		return
 	}
-	if err != nil {
-		fail(w, http.StatusBadGateway, "shell_failed", "Signed in, but the server wouldn't open a shell: "+err.Error())
-		return
-	}
-	a.Store.TouchHost(h.ID)
-	writeJSON(w, http.StatusCreated, s.Info())
+	a.replySignin(w, r, s, step, done)
 }
 
 func (a *API) endSession(w http.ResponseWriter, r *http.Request) {

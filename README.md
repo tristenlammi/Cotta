@@ -5,6 +5,7 @@ Self-hosted SSH in the browser, without the clutter.
 - **One click to connect.** Paste `ssh user@host -p 2222`, a `user@host`, or a bare IP and Cotta fills in the rest.
 - **Sessions stay running on the server.** Close the tab, open Cotta on your phone, and pick up where you left off.
 - **Files on the same connection.** Browse the server, drag files in from your device, download, rename and delete, without logging in a second time.
+- **One-time codes.** When a server asks for more than a password or key, such as a code from an authenticator app or a Duo approval, Cotta shows you its question. Your answer goes to the server and is never saved.
 - **Search and groups.** Find a server by typing part of its name, address, user or group, and sort servers into groups you can fold.
 - **Saved commands.** Keep commands per server (or for all of them) as buttons under the terminal. Saved commands and anything you paste are shown for review first, and only sent when you press Send.
 - **Light and dark.** Follows your system setting, with a switch to override it.
@@ -180,7 +181,7 @@ In your install folder (`~/cotta`, or `/mnt/user/appdata/cotta` on Unraid):
 go test ./...
 ```
 
-`go run ./cmd/devsshd` starts a fake SSH server on `127.0.0.1:2222` for trying the UI without a real machine.
+`go run ./cmd/devsshd` starts a fake SSH server on `127.0.0.1:2222` for trying the UI without a real machine. `go run ./cmd/devsshd 127.0.0.1:2222 code` makes it ask for a one-time code as well.
 
 Browser tests live in `e2e/`. They build Cotta from your checkout and run it in Chromium against throwaway data and the fake SSH server. They need Go and Node, and take a little over a minute because the idle lock is tested for real:
 
