@@ -161,11 +161,13 @@ if [ -n "$HOST_IP" ] || [ -z "$(setting COTTA_HTTPS_DETECTED)" ]; then
 fi
 
 # --- start ---
+# Always recreate: Docker doesn't notice changes inside the data folder, such
+# as another certificate, and would leave the old Cotta running.
 say "Building and starting Cotta"
 if [ -n "$(setting TUNNEL_TOKEN)" ]; then
-	docker compose --profile tunnel up -d --build
+	docker compose --profile tunnel up -d --build --force-recreate
 else
-	docker compose up -d --build
+	docker compose up -d --build --force-recreate
 fi
 
 # Wait until it answers, so that a problem shows up here and not only in the
@@ -210,7 +212,7 @@ if [ -n "$FINGERPRINT" ]; then
 	echo "download $ADDRESS/cotta-ca.crt and trust it (README.md says how)."
 	echo "First compare its SHA-256 fingerprint with this one:"
 	echo "$FINGERPRINT"
-elif [ "$SCHEME" = https ]; then
+elif [ "$SCHEME" = https ] && [ -n "$(setting COTTA_TLS_CERT)" ]; then
 	echo
 	echo "Cotta uses your own certificate. Open it by a name that certificate is for."
 fi

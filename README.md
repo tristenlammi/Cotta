@@ -39,7 +39,7 @@ Do this once per device. It stays valid when you update Cotta.
 1. Open `https://<address>:8230/cotta-ca.crt` and save the file.
 2. Compare its SHA-256 fingerprint with the one `./update.sh` prints at the end (also in `docker logs Cotta`). If they differ, don't trust it.
 3. Add it to the device:
-   - **Windows:** open the file, choose Install Certificate, then the store "Trusted Root Certification Authorities". To see the fingerprint first: `certutil -hashfile cotta-ca.cer SHA256` after saving a copy from the Details tab as DER.
+   - **Windows:** open the file, choose Install Certificate, then the store "Trusted Root Certification Authorities". To see the fingerprint first, run `certutil -dump cotta-ca.crt` and look for "Cert Hash(sha256)".
    - **Mac:** open it in Keychain Access, then set it to "Always Trust". It shows the fingerprint there too.
    - **iPhone, iPad:** open it in Safari and install the profile in Settings, then turn it on under General > About > Certificate Trust Settings.
    - **Android:** Settings, search for "CA certificate", and install the file.
