@@ -190,9 +190,11 @@ func TestPlainExceptions(t *testing.T) {
 	if res.StatusCode != http.StatusOK || res.Cookies()[0].Secure {
 		t.Errorf("localhost: %d %v", res.StatusCode, res.Cookies())
 	}
-	res, _ = r.post("http://"+r.public+"/api/unlock", "cotta.example.com", map[string]string{"X-Forwarded-Proto": "https", "Origin": "https://cotta.example.com"}, pass)
-	if res.StatusCode != http.StatusOK || !res.Cookies()[0].Secure {
-		t.Errorf("behind an HTTPS proxy: %d %v", res.StatusCode, res.Cookies())
+	for _, proto := range []string{"https", "https, http", "HTTPS", "wss"} {
+		res, _ = r.post("http://"+r.public+"/api/unlock", "cotta.example.com", map[string]string{"X-Forwarded-Proto": proto, "Origin": "https://cotta.example.com"}, pass)
+		if res.StatusCode != http.StatusOK || len(res.Cookies()) != 1 || !res.Cookies()[0].Secure || res.Cookies()[0].Name != "cotta_session_https" {
+			t.Errorf("behind a proxy saying %q: %d %v", proto, res.StatusCode, res.Cookies())
+		}
 	}
 	res, _ = r.post("http://"+r.plain+"/api/unlock", "cotta.example.com", nil, pass)
 	if res.StatusCode != http.StatusOK {

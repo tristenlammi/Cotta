@@ -45,7 +45,7 @@ Do this once per device. It stays valid when you update Cotta.
    - **Android:** Settings, search for "CA certificate", and install the file.
    - **Firefox:** if it still warns, import the file under Settings > Certificates > Authorities.
 
-The certificate authority behind it can only vouch for private addresses, local names (such as `.local`, `.lan` and `.home`) and the names your machine had when it was made, not for other websites. Current Chrome and Firefox enforce that; older browsers may not. Its key is in `data/tls`, so keep that folder and your backups private.
+The certificate authority behind it can only vouch for private addresses, local names (such as `.local`, `.lan` and `.home`) and the names your machine had when it was made, not for other websites. Browsers that check these limits refuse its certificates for anything else, but not every browser may check them. Its key is in `data/tls`, so keep that folder and your backups private.
 
 ### Names and addresses
 

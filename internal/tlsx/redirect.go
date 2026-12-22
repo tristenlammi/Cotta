@@ -13,7 +13,7 @@ import (
 // touch the network, and requests an HTTPS proxy passed on.
 func RequireHTTPS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS != nil || isLoopback(r.Host) || forwardedHTTPS(r) {
+		if r.TLS != nil || isLoopback(r.Host) || ForwardedHTTPS(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -63,10 +63,10 @@ func isLoopback(host string) bool {
 	return err == nil && ip.Unmap().IsLoopback()
 }
 
-// forwardedHTTPS reports whether a proxy says the visitor used HTTPS. With
+// ForwardedHTTPS reports whether a proxy says the visitor used HTTPS. With
 // several proxies the first entry is the visitor's; Traefik writes "wss" for
 // WebSockets.
-func forwardedHTTPS(r *http.Request) bool {
+func ForwardedHTTPS(r *http.Request) bool {
 	p, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
 	p = strings.ToLower(strings.TrimSpace(p))
 	return p == "https" || p == "wss"

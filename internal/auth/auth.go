@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"cotta/internal/tlsx"
 	"cotta/internal/vault"
 )
 
@@ -89,7 +90,7 @@ func (a *Auth) sweep() {
 }
 
 func isHTTPS(r *http.Request) bool {
-	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
+	return r.TLS != nil || tlsx.ForwardedHTTPS(r)
 }
 
 // Login issues a browser session cookie. Call only after the passphrase has

@@ -29,8 +29,18 @@ fi
 # --- settings in .env ---
 [ -f .env ] || { cp .env.example .env; chmod 600 .env; }
 
-# Read a value from .env without executing the file.
-setting() { sed -n "s/^$1=//p" .env | tail -n 1; }
+# Read a value from .env without executing the file, the way Docker compose
+# does: without surrounding quotes or spaces, a comment after it, or a
+# Windows line ending.
+setting() {
+	value="$(sed -n "s/^$1=//p" .env | tail -n 1 | tr -d '\r' | sed 's/^[[:space:]]*//')"
+	case "$value" in
+		\"*\"*) value="${value#\"}" && value="${value%%\"*}" ;;
+		\'*\'*) value="${value#\'}" && value="${value%%\'*}" ;;
+		*) value="$(printf '%s\n' "$value" | sed -e 's/ #.*$//' -e 's/[[:space:]]*$//')" ;;
+	esac
+	printf '%s\n' "$value"
+}
 
 # Set KEY to VALUE in .env, replacing an existing line or adding one.
 set_setting() {
@@ -44,6 +54,13 @@ set_setting() {
 		printf '%s=%s\n' "$1" "$2" >> .env
 	fi
 }
+
+# An earlier version could write a line here that compose can't read, which
+# made every docker compose command fail. Empty it before the first one; it is
+# filled in again below.
+if sed -n 's/^COTTA_HTTPS_DETECTED=//p' .env | tr -d '\r' | grep -q '[^A-Za-z0-9.:,-]'; then
+	set_setting COTTA_HTTPS_DETECTED ""
+fi
 
 # --- data folder ---
 # Cotta's database lives in ./data, next to this script. The container does
@@ -142,7 +159,7 @@ lan_ip() {
 }
 
 case "$BIND" in
-	0.0.0.0 | 127.0.0.1 | localhost | *:*) HOST_IP="$(lan_ip)" ;;
+	0.0.0.0 | 127.0.0.1 | *:* | *[!0-9a-fA-F.:]*) HOST_IP="$(lan_ip)" ;;
 	*) HOST_IP="$BIND" ;; # answers on this one address only
 esac
 
@@ -183,7 +200,7 @@ until docker compose exec -T cotta /cotta healthcheck </dev/null >/dev/null 2>&1
 	sleep 1
 done
 
-case "$(setting COTTA_HTTPS | tr -d "\"' \r" | tr 'A-Z' 'a-z')" in
+case "$(setting COTTA_HTTPS | tr 'A-Z' 'a-z')" in
 	off | false | no | 0) SCHEME=http ;;
 	*) SCHEME=https ;;
 esac
