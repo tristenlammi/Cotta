@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -30,6 +31,7 @@ type API struct {
 	Store      *store.Store
 	Vault      *vault.Vault
 	Auth       *auth.Auth
+	SetupCode  *auth.SetupCode
 	Sessions   *session.Manager
 	Static     fs.FS
 	Cloudflare bool
@@ -152,25 +154,55 @@ type passBody struct {
 	Passphrase string `json:"passphrase"`
 }
 
+type setupBody struct {
+	Code       string `json:"code"`
+	Passphrase string `json:"passphrase"`
+}
+
 func (a *API) setup(w http.ResponseWriter, r *http.Request) {
-	var b passBody
+	var b setupBody
 	if !readJSON(w, r, &b) {
 		return
 	}
-	switch err := a.Vault.Setup(b.Passphrase); {
-	case errors.Is(err, vault.ErrWeakPassphrase):
-		fail(w, http.StatusBadRequest, "weak_passphrase", "Use at least 8 characters.")
-	case errors.Is(err, vault.ErrAlreadySetUp):
-		fail(w, http.StatusConflict, "already_set_up", "Cotta is already set up. Unlock it instead.")
-	case err != nil:
+	init, err := a.Vault.Initialized()
+	if err != nil {
 		serverError(w, err)
-	default:
-		if err := a.Auth.Login(w, r); err != nil {
-			serverError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
 	}
+	if init {
+		fail(w, http.StatusConflict, "already_set_up", "Cotta is already set up. Unlock it instead.")
+		return
+	}
+	if len(b.Passphrase) < 8 {
+		fail(w, http.StatusBadRequest, "weak_passphrase", "Use at least 8 characters.")
+		return
+	}
+	if !a.tryPassphrase(w, r, func() error {
+		init, err := a.Vault.Initialized()
+		if err != nil {
+			return err
+		}
+		if init {
+			return vault.ErrAlreadySetUp
+		}
+		if a.SetupCode == nil || !a.SetupCode.Verify(b.Code) {
+			return auth.ErrWrongSetupCode
+		}
+		if err := a.Vault.Setup(b.Passphrase); err != nil {
+			return err
+		}
+		if err := a.SetupCode.Consume(); err != nil {
+			log.Printf("warning: vault was created, but couldn't remove setup code file: %v", err)
+		}
+		return nil
+	}) {
+		return
+	}
+	if err := a.Auth.Login(w, r); err != nil {
+		serverError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // tryPassphrase runs check through the shared passphrase throttle and writes
@@ -187,8 +219,12 @@ func (a *API) tryPassphrase(w http.ResponseWriter, r *http.Request, check func()
 		fail(w, http.StatusTooManyRequests, "throttled", fmt.Sprintf("Too many wrong attempts. Try again in %d min.", int(wait.Minutes())+1))
 	case errors.Is(err, vault.ErrWrongPassphrase):
 		fail(w, http.StatusForbidden, "wrong_passphrase", "That passphrase isn't right.")
+	case errors.Is(err, auth.ErrWrongSetupCode):
+		fail(w, http.StatusForbidden, "wrong_setup_code", "That setup code isn't right.")
 	case errors.Is(err, vault.ErrWeakPassphrase):
 		fail(w, http.StatusBadRequest, "weak_passphrase", "Use at least 8 characters.")
+	case errors.Is(err, vault.ErrAlreadySetUp):
+		fail(w, http.StatusConflict, "already_set_up", "Cotta is already set up. Unlock it instead.")
 	case errors.Is(err, vault.ErrNotSetUp):
 		fail(w, http.StatusConflict, "not_set_up", "Cotta hasn't been set up yet.")
 	default:

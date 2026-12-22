@@ -166,6 +166,22 @@ const brand = () => h('div', { class: 'brand' }, h('img', { src: 'icon.svg', alt
 
 function gate(mode) {
   const setup = mode === 'setup';
+  const code = setup ? h('input', {
+    class: 'input mono',
+    type: 'text',
+    name: 'setup-code',
+    required: true,
+    autocomplete: 'off',
+    autocapitalize: 'off',
+    autocorrect: 'off',
+    spellcheck: 'false',
+    inputmode: 'text',
+    placeholder: 'XXXX-XXXX-XXXX-XXXX',
+    'data-1p-ignore': 'true',
+    'data-lpignore': 'true',
+    'data-bwignore': 'true',
+    'data-form-type': 'other',
+  }) : null;
   const pass = h('input', { class: 'input', type: 'password', required: true, autocomplete: setup ? 'new-password' : 'current-password', minlength: setup ? 8 : null });
   const again = setup ? h('input', { class: 'input', type: 'password', required: true, autocomplete: 'new-password' }) : null;
   const err = h('p', { class: 'error', role: 'alert' });
@@ -177,13 +193,14 @@ function gate(mode) {
       if (setup && pass.value !== again.value) { err.textContent = "Those two don't match."; return; }
       btn.disabled = true;
       try {
-        await api('POST', setup ? '/api/setup' : '/api/unlock', { passphrase: pass.value });
+        await api('POST', setup ? '/api/setup' : '/api/unlock', setup ? { code: code.value, passphrase: pass.value } : { passphrase: pass.value });
         unlocked = true;
         route();
       } catch (e) {
         err.textContent = e.message;
         btn.disabled = false;
-        pass.select();
+        if (setup && e.code === 'wrong_setup_code') code.select();
+        else if (!setup || e.code === 'weak_passphrase') pass.select();
       }
     },
   },
@@ -192,11 +209,15 @@ function gate(mode) {
     h('p', { class: 'muted' }, setup
       ? 'It encrypts your saved keys and passwords. There is no way to recover it if you forget it.'
       : 'Enter your master passphrase to continue.'),
+    setup && h('label', { class: 'field' },
+      h('span', {}, 'Setup code'),
+      code,
+      h('small', { class: 'field-hint' }, 'Shown at the end of install, in ', h('code', {}, 'docker logs Cotta'), ', or in the terminal when running from source.')),
     h('label', { class: 'field' }, h('span', {}, 'Master passphrase'), pass),
     setup && h('label', { class: 'field' }, h('span', {}, 'Type it again'), again),
     err, btn);
   mount(h('div', { class: 'gate' }, form));
-  pass.focus();
+  (code || pass).focus();
 }
 
 async function lockVault() {

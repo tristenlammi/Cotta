@@ -90,7 +90,7 @@ func TestChangePassphraseAPI(t *testing.T) {
 		t.Fatalf("before setup: got %d, want 401", code)
 	}
 
-	if code, body := h.do("POST", "/api/setup", map[string]any{"passphrase": "old-passphrase"}); code != http.StatusOK {
+	if code, body := h.do("POST", "/api/setup", map[string]any{"code": h.setupCode, "passphrase": "old-passphrase"}); code != http.StatusOK {
 		t.Fatalf("setup: %d %v", code, body)
 	}
 
@@ -162,7 +162,7 @@ func TestChangePassphraseAPI(t *testing.T) {
 
 func TestChangePassphraseSharesThrottlingWithUnlock(t *testing.T) {
 	h := newHarness(t)
-	h.do("POST", "/api/setup", map[string]any{"passphrase": "old-passphrase"})
+	h.do("POST", "/api/setup", map[string]any{"code": h.setupCode, "passphrase": "old-passphrase"})
 	u, _ := url.Parse(h.srv.URL)
 	cookie := h.client.Jar.Cookies(u)[0]
 
@@ -213,7 +213,7 @@ func TestChangePassphraseSignsOutOtherBrowsersOnly(t *testing.T) {
 	ctx := context.Background()
 
 	// Browser A sets up the vault.
-	if code, _ := h.do("POST", "/api/setup", map[string]any{"passphrase": "old-passphrase"}); code != http.StatusOK {
+	if code, _ := h.do("POST", "/api/setup", map[string]any{"code": h.setupCode, "passphrase": "old-passphrase"}); code != http.StatusOK {
 		t.Fatalf("setup: %d", code)
 	}
 
@@ -320,7 +320,7 @@ func TestBackupDownloadAndRestore(t *testing.T) {
 	}
 
 	// Setup and store a key, a password host, and a saved command.
-	if code, _ := h.do("POST", "/api/setup", map[string]any{"passphrase": "backup-pass-1"}); code != http.StatusOK {
+	if code, _ := h.do("POST", "/api/setup", map[string]any{"code": h.setupCode, "passphrase": "backup-pass-1"}); code != http.StatusOK {
 		t.Fatalf("setup: %d", code)
 	}
 
@@ -471,7 +471,7 @@ func (f *failingWriter) Write([]byte) (int, error) {
 
 func TestBackupCancelledDownloadRemovesTempFile(t *testing.T) {
 	h := newHarness(t)
-	h.do("POST", "/api/setup", map[string]any{"passphrase": "backup-pass-1"})
+	h.do("POST", "/api/setup", map[string]any{"code": h.setupCode, "passphrase": "backup-pass-1"})
 	u, _ := url.Parse(h.srv.URL)
 	cookie := h.client.Jar.Cookies(u)[0]
 
@@ -529,7 +529,7 @@ func TestChangePassphraseOverHTTPS(t *testing.T) {
 	h := newHarness(t)
 
 	// Browser A sets up over HTTPS and gets cotta_session_https (Secure).
-	wSetup := sendHandler(h, "POST", "/api/setup", `{"passphrase":"old-passphrase"}`, true)
+	wSetup := sendHandler(h, "POST", "/api/setup", `{"code":"`+h.setupCode+`","passphrase":"old-passphrase"}`, true)
 	if wSetup.Code != http.StatusOK {
 		t.Fatalf("setup: %d %s", wSetup.Code, wSetup.Body)
 	}
@@ -574,7 +574,7 @@ func TestChangePassphraseMixedCookieNames(t *testing.T) {
 	h := newHarness(t)
 
 	// Browser A signs in over HTTPS (cotta_session_https); Browser B over plain HTTP.
-	wSetup := sendHandler(h, "POST", "/api/setup", `{"passphrase":"passphrase-1"}`, true)
+	wSetup := sendHandler(h, "POST", "/api/setup", `{"code":"`+h.setupCode+`","passphrase":"passphrase-1"}`, true)
 	tok1 := wSetup.Result().Cookies()[0]
 	wB := sendHandler(h, "POST", "/api/unlock", `{"passphrase":"passphrase-1"}`, false)
 	cookieB := wB.Result().Cookies()[0]
@@ -631,7 +631,7 @@ func TestChangePassphraseExpiredCallerSignsOutEveryone(t *testing.T) {
 	ctx := context.Background()
 
 	// Browser A sets up at t=0.
-	if code, _ := h.do("POST", "/api/setup", map[string]any{"passphrase": "old-passphrase"}); code != http.StatusOK {
+	if code, _ := h.do("POST", "/api/setup", map[string]any{"code": h.setupCode, "passphrase": "old-passphrase"}); code != http.StatusOK {
 		t.Fatalf("setup: %d", code)
 	}
 	host, port := h.sshHostPort()
@@ -704,7 +704,7 @@ func TestAttachRefusesExpiredSession(t *testing.T) {
 		return cur
 	})
 
-	h.do("POST", "/api/setup", map[string]any{"passphrase": "old-passphrase"})
+	h.do("POST", "/api/setup", map[string]any{"code": h.setupCode, "passphrase": "old-passphrase"})
 	host, port := h.sshHostPort()
 	_, probe := h.do("POST", "/api/probe", map[string]any{"host": host, "port": port})
 	_, savedHost := h.do("POST", "/api/hosts", map[string]any{

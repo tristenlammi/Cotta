@@ -15,7 +15,7 @@ import (
 
 func TestUnlockLimit(t *testing.T) {
 	h := newHarness(t)
-	h.do("POST", "/api/setup", map[string]any{"passphrase": "correct horse battery"})
+	h.do("POST", "/api/setup", map[string]any{"code": h.setupCode, "passphrase": "correct horse battery"})
 	unlock := func(remote, cf, pass string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("POST", "/api/unlock", strings.NewReader(`{"passphrase":"`+pass+`"}`))
 		r.RemoteAddr = remote
@@ -66,7 +66,7 @@ func TestIdleLock(t *testing.T) {
 	if code, _ := h.do("POST", "/api/active", nil); code != http.StatusUnauthorized {
 		t.Fatalf("active before signing in: got %d, want 401", code)
 	}
-	h.do("POST", "/api/setup", map[string]any{"passphrase": "correct horse battery"})
+	h.do("POST", "/api/setup", map[string]any{"code": h.setupCode, "passphrase": "correct horse battery"})
 	host, port := h.sshHostPort()
 	_, probe := h.do("POST", "/api/probe", map[string]any{"host": host, "port": port})
 	_, saved := h.do("POST", "/api/hosts", map[string]any{"user": "demo", "host": host, "port": port, "authType": "password", "password": "s3cret-pw", "hostKey": probe["hostKey"]})

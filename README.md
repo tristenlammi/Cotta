@@ -19,7 +19,7 @@ On a machine with git and Docker:
 curl -fsSL https://raw.githubusercontent.com/tristenlammi/Cotta/main/install.sh | sh
 ```
 
-The script prints the address to open: the machine's network address and a port, for example `https://192.168.1.20:8230`. It uses port 8230, or the next free one above it. Your browser will warn about the certificate the first time; see [HTTPS](#https). Choose a master passphrase when it opens; there is no way to recover it.
+The script prints the address to open (for example `https://192.168.1.20:8230`) and a one-time setup code. It uses port 8230, or the next free one above it. Your browser will warn about the certificate the first time; see [HTTPS](#https). Enter the setup code to choose a master passphrase; there is no way to recover the passphrase. To see the code again before setup is done, run `docker logs Cotta` (or `docker compose exec -T cotta /cotta setup-code`).
 
 Cotta installs into `~/cotta` (on Unraid, `/mnt/user/appdata/cotta`) as a container named `Cotta`, reachable from your local network. Settings are in the `.env` file there:
 
@@ -88,7 +88,7 @@ Your data (the encrypted vault and settings) lives in the `data` folder inside t
 go run ./cmd/cotta
 ```
 
-Then open `https://localhost:8230`, or `http://localhost:8230` to skip the certificate warning.
+Then open `https://localhost:8230`, or `http://localhost:8230` to skip the certificate warning. On a new install, enter the one-time setup code printed in the terminal to choose a master passphrase (run `go run ./cmd/cotta setup-code` to print it again before setup is done).
 
 ## Backup and restore
 

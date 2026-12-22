@@ -206,18 +206,43 @@ case "$(setting COTTA_HTTPS | tr 'A-Z' 'a-z')" in
 esac
 # Empty when HTTPS is off or uses your own certificate.
 FINGERPRINT="$(docker compose exec -T cotta /cotta fingerprint </dev/null 2>/dev/null || true)"
+# Empty once the vault has been set up.
+SETUP_CODE="$(docker compose exec -T cotta /cotta setup-code </dev/null 2>/dev/null | tr -d '\r' || true)"
+
+show_setup_code() {
+	[ -n "$SETUP_CODE" ] || return 0
+	echo
+	echo "One-time setup code (needed to choose your master passphrase):"
+	echo
+	echo "    $SETUP_CODE"
+	echo
+	echo "To see it again: docker logs Cotta"
+	echo "(or: docker compose exec -T cotta /cotta setup-code)"
+}
+
+if [ -n "$SETUP_CODE" ]; then
+	PASS_ACTION="choose your master passphrase"
+else
+	PASS_ACTION="enter your master passphrase"
+fi
 
 say "Cotta is running."
 if [ "$BIND" = "127.0.0.1" ]; then
 	ADDRESS="$SCHEME://localhost:$PORT"
-	echo "Open $ADDRESS on this machine and enter your master passphrase."
+	echo "Open $ADDRESS on this machine and $PASS_ACTION."
 	[ "$SCHEME" = http ] || echo "http://localhost:$PORT works too: it never leaves this machine."
+	show_setup_code
 	echo
 	echo "It only answers on this machine. To reach it from your network, set"
 	echo "COTTA_BIND=0.0.0.0 in .env here and run ./update.sh again."
 else
-	ADDRESS="$SCHEME://${HOST_IP:-<this machine's address>}:$PORT"
-	echo "Open $ADDRESS and enter your master passphrase."
+	if [ -n "$HOST_IP" ]; then
+		ADDRESS="$SCHEME://$HOST_IP:$PORT"
+	else
+		ADDRESS="$SCHEME://<this machine's address>:$PORT"
+	fi
+	echo "Open $ADDRESS and $PASS_ACTION."
+	show_setup_code
 	echo
 	echo "Anyone on your network can reach that sign-in page. Don't forward this"
 	echo "port from the internet; use a Cloudflare Tunnel for access from outside."

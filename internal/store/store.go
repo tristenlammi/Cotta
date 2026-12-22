@@ -100,6 +100,34 @@ func Open(path string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// VaultInitialized reports whether the database at path already contains a
+// vault header, without creating or modifying any files.
+func VaultInitialized(path string) (bool, error) {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?mode=ro&_pragma=busy_timeout(1000)")
+	if err != nil {
+		return false, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var one int
+	err = db.QueryRow(`SELECT 1 FROM settings WHERE key = 'vault'`).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		if strings.Contains(err.Error(), "no such table") {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 func cleanBackupTemps(dir string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {

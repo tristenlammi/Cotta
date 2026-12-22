@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -30,6 +32,8 @@ const passphrase = "correct horse battery"
 
 type running struct {
 	t             *testing.T
+	dir           string
+	setupCode     string
 	public, plain string // host:port
 	ca            []byte
 	client        *http.Client // trusts only Cotta's authority; keeps cookies
@@ -51,9 +55,13 @@ func start(t *testing.T, env map[string]string, access func(http.Handler) http.H
 		t.Fatal(err)
 	}
 	v, mgr := vault.New(st), session.NewManager()
-	a := &api.API{Store: st, Vault: v, Auth: auth.New(v, time.Hour), Sessions: mgr, Static: fstest.MapFS{"index.html": {Data: []byte("page")}}}
+	sc, err := prepareSetupCode(dir, v, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &api.API{Store: st, Vault: v, Auth: auth.New(v, time.Hour), SetupCode: sc, Sessions: mgr, Static: fstest.MapFS{"index.html": {Data: []byte("page")}}}
 	public, plain := door.handlers(a.Handler(), access)
-	r := &running{t: t}
+	r := &running{t: t, dir: dir, setupCode: sc.Code()}
 	serve := func(h http.Handler, wrap bool) string {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -129,7 +137,7 @@ func TestHTTPSEndToEnd(t *testing.T) {
 		t.Fatalf("plain setup: %d %q", res.StatusCode, res.Header.Get("Location"))
 	}
 
-	res, body := r.post(base+"/api/setup", "", origin, map[string]any{"passphrase": passphrase})
+	res, body := r.post(base+"/api/setup", "", origin, map[string]any{"code": r.setupCode, "passphrase": passphrase})
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("setup over HTTPS: %d %v", res.StatusCode, body)
 	}
@@ -186,7 +194,16 @@ func TestHTTPSEndToEnd(t *testing.T) {
 func TestPlainExceptions(t *testing.T) {
 	r := start(t, nil, nil)
 	pass := map[string]any{"passphrase": passphrase}
-	res, _ := r.post("http://"+r.public+"/api/setup", "localhost:8230", nil, pass)
+	// Setup code is required on localhost and on the plain tunnel port too.
+	res, body := r.post("http://"+r.public+"/api/setup", "localhost:8230", nil, pass)
+	if res.StatusCode != http.StatusForbidden || body["code"] != "wrong_setup_code" {
+		t.Fatalf("localhost setup without code: %d %v", res.StatusCode, body)
+	}
+	res, body = r.post("http://"+r.plain+"/api/setup", "cotta.example.com", nil, pass)
+	if res.StatusCode != http.StatusForbidden || body["code"] != "wrong_setup_code" {
+		t.Fatalf("plain port setup without code: %d %v", res.StatusCode, body)
+	}
+	res, _ = r.post("http://"+r.public+"/api/setup", "localhost:8230", nil, map[string]any{"code": r.setupCode, "passphrase": passphrase})
 	if res.StatusCode != http.StatusOK || res.Cookies()[0].Secure {
 		t.Errorf("localhost: %d %v", res.StatusCode, res.Cookies())
 	}
@@ -204,7 +221,7 @@ func TestPlainExceptions(t *testing.T) {
 
 func TestHTTPSOff(t *testing.T) {
 	r := start(t, map[string]string{"COTTA_HTTPS": "off"}, nil)
-	res, _ := r.post("http://"+r.public+"/api/setup", "192.168.1.20:8230", nil, map[string]any{"passphrase": passphrase})
+	res, _ := r.post("http://"+r.public+"/api/setup", "192.168.1.20:8230", nil, map[string]any{"code": r.setupCode, "passphrase": passphrase})
 	if res.StatusCode != http.StatusOK || res.Cookies()[0].Secure || res.Cookies()[0].Name != "cotta_session" {
 		t.Errorf("got %d %v", res.StatusCode, res.Cookies())
 	}
@@ -239,4 +256,75 @@ func TestBadSettings(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSetupCodeStartupAndSubcommand(t *testing.T) {
+	// Build the binary once so we can test the real `setup-code` subcommand
+	// exit codes and stdout without disturbing a running server.
+	bin := filepath.Join(t.TempDir(), "cotta.exe")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	runSub := func(dataDir string) (string, int) {
+		cmd := exec.Command(bin, "setup-code")
+		cmd.Env = append(os.Environ(), "COTTA_DATA="+dataDir)
+		out, err := cmd.Output()
+		if err == nil {
+			return string(out), 0
+		}
+		if ee, ok := err.(*exec.ExitError); ok {
+			return string(out), ee.ExitCode()
+		}
+		t.Fatalf("exec setup-code: %v", err)
+		return "", -1
+	}
+
+	// Empty data dir: subcommand exits 1, prints nothing, creates nothing.
+	emptyDir := t.TempDir()
+	if out, exit := runSub(emptyDir); exit != 1 || out != "" {
+		t.Fatalf("empty dir: exit=%d out=%q, want 1 and empty", exit, out)
+	}
+	if entries, err := os.ReadDir(emptyDir); err != nil || len(entries) != 0 {
+		t.Fatalf("subcommand modified empty dir: %v %v", entries, err)
+	}
+
+	// New install: prepareSetupCode creates the code; subcommand prints only it.
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "cotta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := vault.New(st)
+	sc, err := prepareSetupCode(dir, v, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, exit := runSub(dir); exit != 0 || out != sc.Code()+"\n" {
+		t.Fatalf("pending setup: exit=%d out=%q, want 0 and %q", exit, out, sc.Code()+"\n")
+	}
+
+	// Restart before setup keeps the same code.
+	sc2, err := prepareSetupCode(dir, v, nil)
+	if err != nil || sc2.Code() != sc.Code() {
+		t.Fatalf("restart before setup: got %v %v, want %q", sc2, err, sc.Code())
+	}
+
+	// Once the vault is initialized (even if a leftover file still exists),
+	// the subcommand exits 1 printing nothing.
+	if err := v.Setup(passphrase); err != nil {
+		t.Fatal(err)
+	}
+	if out, exit := runSub(dir); exit != 1 || out != "" {
+		t.Fatalf("initialized vault with leftover file: exit=%d out=%q, want 1 and empty", exit, out)
+	}
+
+	// Startup on an initialized vault removes the leftover file and returns nil.
+	sc3, err := prepareSetupCode(dir, v, nil)
+	if err != nil || sc3 != nil {
+		t.Fatalf("startup on initialized vault: got %v %v, want nil, nil", sc3, err)
+	}
+	if _, err := os.Stat(auth.SetupCodePath(dir)); !os.IsNotExist(err) {
+		t.Fatalf("leftover setup code file was not removed: %v", err)
+	}
+	st.Close()
 }

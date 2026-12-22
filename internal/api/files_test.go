@@ -19,7 +19,7 @@ import (
 // session, returning the session's API prefix.
 func startSession(t *testing.T, h *harness) string {
 	t.Helper()
-	h.do("POST", "/api/setup", map[string]any{"passphrase": "correct horse battery"})
+	h.do("POST", "/api/setup", map[string]any{"code": h.setupCode, "passphrase": "correct horse battery"})
 	host, port := h.sshHostPort()
 	_, probe := h.do("POST", "/api/probe", map[string]any{"host": host, "port": port})
 	_, saved := h.do("POST", "/api/hosts", map[string]any{"user": "demo", "host": host, "port": port, "authType": "password", "password": "s3cret-pw", "hostKey": probe["hostKey"]})

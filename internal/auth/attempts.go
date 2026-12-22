@@ -42,8 +42,8 @@ func (e *ThrottledError) Error() string { return "too many passphrase attempts" 
 // otherwise whatever check returned.
 //
 // The attempt is reserved before the wait, so guesses in progress count
-// towards the limit. Only vault.ErrWrongPassphrase uses the attempt up; any
-// other error gives it back.
+// towards the limit. Only vault.ErrWrongPassphrase and ErrWrongSetupCode use
+// the attempt up; any other error gives it back.
 func (a *Auth) TryPassphrase(ctx context.Context, addr string, check func() error) error {
 	if ok, wait := a.reserve(addr); !ok {
 		return &ThrottledError{Wait: wait}
@@ -95,7 +95,7 @@ func (a *Auth) settle(addr string, err error) {
 	switch {
 	case err == nil:
 		t.failures = nil
-	case errors.Is(err, vault.ErrWrongPassphrase):
+	case errors.Is(err, vault.ErrWrongPassphrase), errors.Is(err, ErrWrongSetupCode):
 		t.failures = append(t.failures, a.now())
 	}
 	if t.unused() {

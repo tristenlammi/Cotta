@@ -27,13 +27,14 @@ import (
 )
 
 type harness struct {
-	t       *testing.T
-	dataDir string
-	srv     *httptest.Server
-	client  *http.Client
-	ssh     *testssh.Server
-	mgr     *session.Manager
-	api     *api.API
+	t         *testing.T
+	dataDir   string
+	setupCode string
+	srv       *httptest.Server
+	client    *http.Client
+	ssh       *testssh.Server
+	mgr       *session.Manager
+	api       *api.API
 }
 
 func newHarness(t *testing.T) *harness { return newHarnessAt(t, time.Now) }
@@ -47,8 +48,12 @@ func newHarnessAt(t *testing.T, now func() time.Time) *harness {
 		t.Fatal(err)
 	}
 	v := vault.New(st)
+	sc, err := auth.EnsureSetupCode(dataDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	mgr := session.NewManager()
-	a := &api.API{Store: st, Vault: v, Auth: auth.NewWithClock(v, time.Hour, now), Sessions: mgr, Static: fstest.MapFS{"index.html": {Data: []byte("ok")}}}
+	a := &api.API{Store: st, Vault: v, Auth: auth.NewWithClock(v, time.Hour, now), SetupCode: sc, Sessions: mgr, Static: fstest.MapFS{"index.html": {Data: []byte("ok")}}}
 	srv := httptest.NewServer(a.Handler())
 	sshd, err := testssh.Start("127.0.0.1:0", "demo", "s3cret-pw")
 	if err != nil {
@@ -56,7 +61,7 @@ func newHarnessAt(t *testing.T, now func() time.Time) *harness {
 	}
 	jar, _ := cookiejar.New(nil)
 	t.Cleanup(func() { mgr.CloseAll(); srv.Close(); sshd.Close(); st.Close() })
-	return &harness{t: t, dataDir: dataDir, srv: srv, client: &http.Client{Jar: jar}, ssh: sshd, mgr: mgr, api: a}
+	return &harness{t: t, dataDir: dataDir, setupCode: sc.Code(), srv: srv, client: &http.Client{Jar: jar}, ssh: sshd, mgr: mgr, api: a}
 }
 
 // do sends a JSON request the way the frontend does and decodes the reply.
@@ -127,10 +132,10 @@ func TestEndToEnd(t *testing.T) {
 	if code, _ := h.do("GET", "/api/hosts", nil); code != http.StatusUnauthorized {
 		t.Fatalf("hosts before setup: got %d, want 401", code)
 	}
-	if code, _ := h.do("POST", "/api/setup", map[string]any{"passphrase": "short"}); code != http.StatusBadRequest {
+	if code, _ := h.do("POST", "/api/setup", map[string]any{"code": h.setupCode, "passphrase": "short"}); code != http.StatusBadRequest {
 		t.Fatalf("weak passphrase: got %d, want 400", code)
 	}
-	if code, body := h.do("POST", "/api/setup", map[string]any{"passphrase": "correct horse battery"}); code != http.StatusOK {
+	if code, body := h.do("POST", "/api/setup", map[string]any{"code": h.setupCode, "passphrase": "correct horse battery"}); code != http.StatusOK {
 		t.Fatalf("setup: %d %v", code, body)
 	}
 
@@ -229,7 +234,7 @@ func TestEndToEnd(t *testing.T) {
 
 func TestWrongPasswordAndAskEachTime(t *testing.T) {
 	h := newHarness(t)
-	h.do("POST", "/api/setup", map[string]any{"passphrase": "correct horse battery"})
+	h.do("POST", "/api/setup", map[string]any{"code": h.setupCode, "passphrase": "correct horse battery"})
 	host, port := h.sshHostPort()
 	_, probe := h.do("POST", "/api/probe", map[string]any{"host": host, "port": port})
 	if probe["reachable"] != true {
@@ -252,7 +257,7 @@ func TestWrongPasswordAndAskEachTime(t *testing.T) {
 
 func TestKeySignIn(t *testing.T) {
 	h := newHarness(t)
-	h.do("POST", "/api/setup", map[string]any{"passphrase": "correct horse battery"})
+	h.do("POST", "/api/setup", map[string]any{"code": h.setupCode, "passphrase": "correct horse battery"})
 	host, port := h.sshHostPort()
 	_, probe := h.do("POST", "/api/probe", map[string]any{"host": host, "port": port})
 
@@ -285,7 +290,7 @@ func TestKeySignIn(t *testing.T) {
 
 func TestSavedCommands(t *testing.T) {
 	h := newHarness(t)
-	h.do("POST", "/api/setup", map[string]any{"passphrase": "correct horse battery"})
+	h.do("POST", "/api/setup", map[string]any{"code": h.setupCode, "passphrase": "correct horse battery"})
 	mkHost := func(name string) any {
 		_, saved := h.do("POST", "/api/hosts", map[string]any{"name": name, "user": "demo", "host": "192.168.50.10", "authType": "ask"})
 		return saved["id"]

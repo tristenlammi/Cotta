@@ -65,6 +65,45 @@ func printFingerprint(dataDir string) {
 	os.Exit(0)
 }
 
+// setupCodeOutput returns the active setup code while setup is still to be
+// done, without creating or modifying any files.
+func setupCodeOutput(dataDir string) (string, bool) {
+	code, err := auth.ReadSetupCode(dataDir)
+	if err != nil {
+		return "", false
+	}
+	init, err := store.VaultInitialized(filepath.Join(dataDir, "cotta.db"))
+	if err != nil || init {
+		return "", false
+	}
+	return code, true
+}
+
+// printSetupCode is how update.sh (and the user) reads the one-time setup code
+// before the vault has been initialised.
+func printSetupCode(dataDir string) {
+	code, ok := setupCodeOutput(dataDir)
+	if !ok {
+		os.Exit(1)
+	}
+	fmt.Println(code)
+	os.Exit(0)
+}
+
+func prepareSetupCode(dataDir string, v *vault.Vault, logf func(string, ...any)) (*auth.SetupCode, error) {
+	init, err := v.Initialized()
+	if err != nil {
+		return nil, fmt.Errorf("checking vault: %w", err)
+	}
+	if init {
+		if err := auth.RemoveSetupCode(dataDir); err != nil && logf != nil {
+			logf("warning: couldn't remove leftover setup code file: %v", err)
+		}
+		return nil, nil
+	}
+	return auth.EnsureSetupCode(dataDir, logf)
+}
+
 // firstPort is where the search for a free port starts. Inside the Docker
 // image the addresses are fixed and the published port is chosen by
 // update.sh instead.
@@ -170,6 +209,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "fingerprint" {
 		printFingerprint(env("COTTA_DATA", "data"))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "setup-code" {
+		printSetupCode(env("COTTA_DATA", "data"))
+	}
 	// Flags override the environment; handy for local development.
 	addrFlag := flag.String("addr", os.Getenv("COTTA_ADDR"), "address to listen on (default: first free port from 8230 up)")
 	dataFlag := flag.String("data", env("COTTA_DATA", "data"), "directory for the database")
@@ -201,9 +243,13 @@ func main() {
 	defer st.Close()
 
 	v := vault.New(st)
+	setupCode, err := prepareSetupCode(dataDir, v, log.Printf)
+	if err != nil {
+		log.Fatalf("setup code: %v", err)
+	}
 	sessions := session.NewManager()
 	a := &api.API{
-		Store: st, Vault: v, Auth: auth.New(v, idle), Sessions: sessions,
+		Store: st, Vault: v, Auth: auth.New(v, idle), SetupCode: setupCode, Sessions: sessions,
 		Static: web.FS, Cloudflare: cfTeam != "",
 	}
 	var access func(http.Handler) http.Handler
@@ -244,6 +290,9 @@ func main() {
 			scheme = "https"
 		}
 		log.Printf("Open %s://localhost:%s", scheme, port)
+	}
+	if setupCode != nil {
+		log.Printf("Setup code: %s (needed on the setup page to choose your master passphrase)", setupCode.Code())
 	}
 
 	stop := make(chan os.Signal, 1)
