@@ -27,12 +27,13 @@ import (
 )
 
 type harness struct {
-	t      *testing.T
-	srv    *httptest.Server
-	client *http.Client
-	ssh    *testssh.Server
-	mgr    *session.Manager
-	api    *api.API
+	t       *testing.T
+	dataDir string
+	srv     *httptest.Server
+	client  *http.Client
+	ssh     *testssh.Server
+	mgr     *session.Manager
+	api     *api.API
 }
 
 func newHarness(t *testing.T) *harness { return newHarnessAt(t, time.Now) }
@@ -40,7 +41,8 @@ func newHarness(t *testing.T) *harness { return newHarnessAt(t, time.Now) }
 // newHarnessAt is newHarness with sign-in running on the given clock.
 func newHarnessAt(t *testing.T, now func() time.Time) *harness {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "cotta.db"))
+	dataDir := t.TempDir()
+	st, err := store.Open(filepath.Join(dataDir, "cotta.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +56,7 @@ func newHarnessAt(t *testing.T, now func() time.Time) *harness {
 	}
 	jar, _ := cookiejar.New(nil)
 	t.Cleanup(func() { mgr.CloseAll(); srv.Close(); sshd.Close(); st.Close() })
-	return &harness{t: t, srv: srv, client: &http.Client{Jar: jar}, ssh: sshd, mgr: mgr, api: a}
+	return &harness{t: t, dataDir: dataDir, srv: srv, client: &http.Client{Jar: jar}, ssh: sshd, mgr: mgr, api: a}
 }
 
 // do sends a JSON request the way the frontend does and decodes the reply.

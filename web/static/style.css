@@ -122,6 +122,14 @@ h2 { font-size: 18px; font-weight: 800; }
 .keyrow { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .pubkey { background: var(--ground); border: 1px solid var(--border); border-radius: var(--r-control); padding: 10px 12px; font: 400 12px var(--mono); word-break: break-all; }
 
+.vault-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; max-width: 960px; align-items: start; }
+.vault-form { display: flex; flex-direction: column; gap: 14px; }
+.vault-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.backup-notes { margin: 0; padding: 12px 14px 12px 30px; border-radius: 12px; background: var(--ground); color: var(--muted); font-size: 13px; font-weight: 600; display: flex; flex-direction: column; gap: 8px; }
+.backup-notes li { padding-left: 2px; }
+.backup-notes strong { color: var(--ink); }
+.topbar .actions a[aria-current] { background: var(--surface); color: var(--primary-strong); box-shadow: 0 1px 0 var(--border); }
+
 /* ---- dialogs ---- */
 dialog { border: 0; padding: 0; background: var(--surface); color: var(--ink); border-radius: var(--r-dialog); width: min(520px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); box-shadow: 0 24px 80px rgba(43,29,22,.3); }
 dialog::backdrop { background: rgba(20,13,10,.6); }
@@ -264,6 +272,8 @@ button.crumb:hover { background: var(--ground); color: var(--ink); }
   .quick input { font-size: 15px; padding: 0 8px; }
   .quick .btn { padding: 0 16px; }
   .grid, .grid.running { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .vault-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .vault-actions .btn { flex: 1; }
   .card { padding: 14px; }
   .card.live .card-head { flex-wrap: wrap; }
   .card.live .card-text { flex-basis: calc(100% - 52px); }

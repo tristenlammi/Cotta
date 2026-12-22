@@ -47,6 +47,7 @@ type Sub struct {
 	C      chan []byte // closed when the session ends or this browser is dropped
 	Device string
 
+	owner      any // caller-supplied identity (e.g. *auth.Session) for selective detach
 	cols, rows int
 	sized      bool
 	dropped    bool
@@ -167,7 +168,11 @@ func (m *Manager) List() []Info {
 
 // DetachAll disconnects every browser but leaves the shells running. Used
 // when the vault is locked.
-func (m *Manager) DetachAll() {
+func (m *Manager) DetachAll() { m.DetachExcept(nil) }
+
+// DetachExcept disconnects every browser whose owner is not keep, leaving
+// shells running. When keep is nil, every browser is detached.
+func (m *Manager) DetachExcept(keep any) {
 	m.mu.Lock()
 	all := make([]*Session, 0, len(m.sessions))
 	for _, s := range m.sessions {
@@ -177,6 +182,9 @@ func (m *Manager) DetachAll() {
 	for _, s := range all {
 		s.mu.Lock()
 		for sub := range s.subs {
+			if keep != nil && sub.owner == keep {
+				continue
+			}
 			sub.dropped = true
 			close(sub.C)
 			delete(s.subs, sub)
@@ -261,8 +269,9 @@ func (s *Session) output(p []byte) {
 }
 
 // Attach subscribes a browser and returns the scrollback to replay first.
+// owner is an optional comparable value used by Manager.DetachExcept.
 // Returns nil if the session has already ended.
-func (s *Session) Attach(device string) (*Sub, []byte) {
+func (s *Session) Attach(device string, owner any) (*Sub, []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -275,7 +284,7 @@ func (s *Session) Attach(device string) (*Sub, []byte) {
 		snap = append(snap, altOn[0]...)
 	}
 	snap = append(snap, s.buf...)
-	sub := &Sub{C: make(chan []byte, subBuffer), Device: device}
+	sub := &Sub{C: make(chan []byte, subBuffer), Device: device, owner: owner}
 	s.subs[sub] = struct{}{}
 	return sub, snap
 }

@@ -17,6 +17,7 @@ const ICONS = {
   sun: '<circle cx="10" cy="10" r="3.2"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M4.7 15.3l1.4-1.4M13.9 6.1l1.4-1.4"/>',
   clipboard: '<rect x="4.5" y="4" width="11" height="13" rx="2"/><path d="M7.5 4V3.2A1.2 1.2 0 018.7 2h2.6a1.2 1.2 0 011.2 1.2V4M7.5 9h5M7.5 12.5h3.5"/>',
   key: '<circle cx="7" cy="13" r="3.2"/><path d="M9.3 10.7L16.5 3.5M13.5 6.5l2.2 2.2"/>',
+  shield: '<path d="M10 2.5L4 5v4.5c0 4 2.6 6.8 6 8 3.4-1.2 6-4 6-8V5l-6-2.5z"/>',
   left: '<path d="M12 5l-5 5 5 5"/>', right: '<path d="M8 5l5 5-5 5"/>',
   up: '<path d="M5 12l5-5 5 5"/>', down: '<path d="M5 8l5 5 5-5"/>',
 };
@@ -154,6 +155,7 @@ function route() {
     return sessionView(m[1], mode);
   }
   if (hash === '#/keys') return keysView();
+  if (hash === '#/vault') return vaultView();
   return homeView();
 }
 window.addEventListener('hashchange', route);
@@ -356,7 +358,8 @@ function shell(active, main) {
       brand(),
       h('div', { class: 'nav' },
         link('#/', 'All servers', 'home', h('span', { class: 'count' }, String(state.hosts.length || ''))),
-        link('#/keys', 'Keys', 'keys')),
+        link('#/keys', 'Keys', 'keys'),
+        link('#/vault', 'Vault & backup', 'vault')),
       h('div', { class: 'spacer' }),
       h('div', { class: 'nav' },
         themeButton(false),
@@ -364,6 +367,7 @@ function shell(active, main) {
     h('header', { class: 'topbar' },
       brand(),
       h('div', { class: 'actions' },
+        h('a', { class: 'btn ghost icon-only', href: '#/vault', 'aria-label': 'Vault & backup', 'aria-current': active === 'vault' ? 'page' : null }, icon('shield')),
         themeButton(true),
         h('button', { class: 'btn ghost icon-only', type: 'button', 'aria-label': 'Lock vault', onclick: lockVault }, icon('lock')))),
     main,
@@ -709,6 +713,108 @@ async function keysView() {
   mount(shell('keys', main));
   paint();
   load();
+}
+
+// ---------- vault & backup ----------
+
+function vaultView() {
+  const cur = h('input', { id: 'vp-cur', class: 'input', type: 'password', autocomplete: 'current-password' });
+  const next = h('input', { id: 'vp-new', class: 'input', type: 'password', autocomplete: 'new-password', placeholder: 'At least 8 characters' });
+  const again = h('input', { id: 'vp-again', class: 'input', type: 'password', autocomplete: 'new-password' });
+  const passErr = h('p', { class: 'error', role: 'alert' });
+  const saveBtn = h('button', { class: 'btn primary', type: 'submit' }, 'Change passphrase');
+
+  const passForm = h('form', {
+    class: 'vault-form',
+    novalidate: true,
+    onsubmit: async (ev) => {
+      ev.preventDefault();
+      passErr.textContent = '';
+      if (!cur.value) { passErr.textContent = 'Enter your current passphrase.'; cur.focus(); return; }
+      if (next.value.length < 8) { passErr.textContent = 'Use at least 8 characters.'; next.focus(); return; }
+      if (next.value !== again.value) { passErr.textContent = "Those two don't match."; again.focus(); return; }
+      await withBusy(saveBtn, 'Changing…', async () => {
+        try {
+          await api('POST', '/api/passphrase', { current: cur.value, new: next.value });
+          cur.value = next.value = again.value = '';
+          toast('Master passphrase changed. Other browsers have been signed out.');
+        } catch (e) {
+          if (e.status !== 401) {
+            passErr.textContent = e.message;
+            if (e.code === 'wrong_passphrase') cur.focus();
+          }
+        }
+      });
+    },
+  },
+    h('div', { class: 'check warn' },
+      h('strong', {}, 'A forgotten passphrase cannot be recovered.'),
+      h('span', {}, 'Changing it signs every other browser out and detaches their terminals. Running sessions stay alive on your Cotta server.')),
+    h('label', { class: 'field' }, h('span', {}, 'Current passphrase'), cur),
+    h('label', { class: 'field' }, h('span', {}, 'New passphrase'), next),
+    h('label', { class: 'field' }, h('span', {}, 'Type new passphrase again'), again),
+    passErr,
+    h('div', { class: 'vault-actions' }, saveBtn));
+
+  const bakErr = h('p', { class: 'error', role: 'alert' });
+  const bakBtn = h('button', {
+    class: 'btn primary',
+    type: 'button',
+    onclick: () => withBusy(bakBtn, 'Preparing backup…', downloadBackup),
+  }, 'Download backup');
+
+  async function downloadBackup() {
+    bakErr.textContent = '';
+    let res;
+    try {
+      res = await fetch('/api/backup', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-Cotta': '1' },
+      });
+    } catch {
+      bakErr.textContent = "Can't reach your Cotta server.";
+      return;
+    }
+    if (!res.ok) {
+      let data = {};
+      try { data = await res.json(); } catch { /* empty or non-JSON body */ }
+      if (res.status === 401 && unlocked) { unlocked = false; boot(); return; }
+      bakErr.textContent = data.error || "Couldn't download the backup.";
+      return;
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get('Content-Disposition') || '';
+    const m = cd.match(/filename="?([^";]+)"?/i);
+    const name = m ? m[1] : `cotta-backup-${new Date().toISOString().slice(0, 10)}.db`;
+    const url = URL.createObjectURL(blob);
+    const a = h('a', { href: url, download: name, style: 'display:none' });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    toast(`Backup downloaded (${name}).`);
+  }
+
+  const main = h('main', { class: 'main' },
+    h('section', { class: 'section' },
+      h('h1', { class: 'title', style: 'display:block' }, 'Vault & backup'),
+      h('p', { class: 'muted' }, 'Change your master passphrase or download a consistent copy of your Cotta database.')),
+    h('div', { class: 'vault-grid' },
+      h('article', { class: 'card' },
+        h('h2', {}, 'Master passphrase'),
+        passForm),
+      h('article', { class: 'card' },
+        h('h2', {}, 'Download a backup'),
+        h('p', { class: 'muted' }, 'Downloads one consistent snapshot of your database while Cotta keeps running.'),
+        h('ul', { class: 'backup-notes' },
+          h('li', {}, h('strong', {}, 'Secrets stay encrypted: '), 'passwords, private keys and saved commands remain encrypted inside the file.'),
+          h('li', {}, h('strong', {}, 'Keep it private: '), 'server names, user names and addresses are readable in the file.'),
+          h('li', {}, h('strong', {}, 'Passphrase at backup time: '), 'the backup opens with the master passphrase in use when it was made — changing your passphrase later does not change old backups.')),
+        bakErr,
+        h('div', { class: 'vault-actions' }, bakBtn))));
+
+  mount(shell('vault', main));
 }
 
 // ---------- files (SFTP over the session's connection) ----------

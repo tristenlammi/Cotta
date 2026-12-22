@@ -20,6 +20,15 @@ const cookieName = "cotta_session"
 // browsers accept.
 const cookieAge = 400 * 24 * time.Hour
 
+// Session represents one signed-in browser. Rotating its cookie keeps the same
+// Session pointer so open terminals from that browser stay attached while
+// every other browser is signed out and detached.
+type Session struct {
+	token string
+	used  time.Time
+	dead  bool
+}
+
 type Auth struct {
 	vault *vault.Vault
 	idle  time.Duration
@@ -28,7 +37,7 @@ type Auth struct {
 	checking chan struct{} // holds one item while a passphrase is being checked
 
 	mu         sync.Mutex
-	sessions   map[string]time.Time // token -> last real use
+	sessions   map[string]*Session  // token -> browser session
 	attempts   map[string]*attempts // client address -> its passphrase attempts
 	emptyTicks int
 }
@@ -44,7 +53,7 @@ func NewWithClock(v *vault.Vault, idle time.Duration, now func() time.Time) *Aut
 	a := &Auth{
 		vault: v, idle: idle, now: now,
 		checking: make(chan struct{}, 1),
-		sessions: map[string]time.Time{}, attempts: map[string]*attempts{},
+		sessions: map[string]*Session{}, attempts: map[string]*attempts{},
 	}
 	go a.janitor()
 	return a
@@ -60,8 +69,9 @@ func (a *Auth) janitor() {
 func (a *Auth) sweep() {
 	a.mu.Lock()
 	now := a.now()
-	for tok, used := range a.sessions {
-		if now.Sub(used) > a.idle {
+	for tok, s := range a.sessions {
+		if now.Sub(s.used) > a.idle {
+			s.dead = true
 			delete(a.sessions, tok)
 		}
 	}
@@ -86,60 +96,138 @@ func isHTTPS(r *http.Request) bool {
 	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
 }
 
-// Login issues a browser session cookie. Call only after the passphrase has
-// been verified.
-func (a *Auth) Login(w http.ResponseWriter, r *http.Request) error {
+func newToken() (string, error) {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
-		return err
+		return "", err
 	}
-	tok := base64.RawURLEncoding.EncodeToString(raw)
-	a.mu.Lock()
-	a.sessions[tok] = a.now()
-	a.emptyTicks = 0
-	a.mu.Unlock()
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+func setSessionCookie(w http.ResponseWriter, r *http.Request, tok string) {
 	http.SetCookie(w, &http.Cookie{
 		Name: cookieName, Value: tok, Path: "/",
 		HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: isHTTPS(r),
 		MaxAge: int(cookieAge.Seconds()),
 	})
+}
+
+// Login issues a browser session cookie. Call only after the passphrase has
+// been verified.
+func (a *Auth) Login(w http.ResponseWriter, r *http.Request) error {
+	tok, err := newToken()
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.sessions[tok] = &Session{token: tok, used: a.now()}
+	a.emptyTicks = 0
+	a.mu.Unlock()
+	setSessionCookie(w, r, tok)
 	return nil
+}
+
+// KeepOnly signs every other browser out and issues a fresh session cookie to
+// the browser that made r. It returns that browser's Session so its open
+// terminals can be kept while every other browser's are detached. If r's
+// session is already gone or the vault is locked, it returns nil without
+// issuing a cookie.
+func (a *Auth) KeepOnly(w http.ResponseWriter, r *http.Request) (*Session, error) {
+	c, err := r.Cookie(cookieName)
+	if err != nil || !a.vault.Unlocked() {
+		return nil, nil
+	}
+	tok, err := newToken()
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	now := a.now()
+	cur, ok := a.sessions[c.Value]
+	if !ok || now.Sub(cur.used) > a.idle || !a.vault.Unlocked() {
+		if ok {
+			cur.dead = true
+			delete(a.sessions, c.Value)
+		}
+		a.mu.Unlock()
+		return nil, nil
+	}
+	for _, s := range a.sessions {
+		if s != cur {
+			s.dead = true
+		}
+	}
+	cur.token = tok
+	cur.used = now
+	a.sessions = map[string]*Session{tok: cur}
+	a.emptyTicks = 0
+	a.mu.Unlock()
+	setSessionCookie(w, r, tok)
+	return cur, nil
+}
+
+// Session returns the live browser session carried by r, or nil.
+func (a *Auth) Session(r *http.Request) *Session { return a.lookup(r, false) }
+
+// SessionAlive reports whether s is still signed in and the vault is unlocked.
+// Like Authenticated, it does not restart the idle timer.
+func (a *Auth) SessionAlive(s *Session) bool {
+	if s == nil || !a.vault.Unlocked() {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if s.dead {
+		return false
+	}
+	if a.now().Sub(s.used) > a.idle {
+		s.dead = true
+		delete(a.sessions, s.token)
+		return false
+	}
+	return true
 }
 
 // Authenticated reports whether the request carries a live session and the
 // vault is unlocked. It leaves the idle timer alone, so background polling
 // can't keep a session alive; see Renew.
-func (a *Auth) Authenticated(r *http.Request) bool { return a.check(r, false) }
+func (a *Auth) Authenticated(r *http.Request) bool { return a.lookup(r, false) != nil }
 
 // Renew restarts the idle timer of the request's session. Call it only when
 // a person is using the browser. It can't revive an expired session, and
 // reports false for one.
-func (a *Auth) Renew(r *http.Request) bool { return a.check(r, true) }
+func (a *Auth) Renew(r *http.Request) bool { return a.lookup(r, true) != nil }
 
-func (a *Auth) check(r *http.Request, renew bool) bool {
+func (a *Auth) lookup(r *http.Request, renew bool) *Session {
 	c, err := r.Cookie(cookieName)
 	if err != nil || !a.vault.Unlocked() {
-		return false
+		return nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
-	used, ok := a.sessions[c.Value]
-	if !ok || now.Sub(used) > a.idle {
-		delete(a.sessions, c.Value)
-		return false
+	s, ok := a.sessions[c.Value]
+	if !ok || now.Sub(s.used) > a.idle {
+		if ok {
+			s.dead = true
+			delete(a.sessions, c.Value)
+		}
+		return nil
 	}
 	if renew {
-		a.sessions[c.Value] = now
+		s.used = now
 	}
-	return true
+	return s
 }
 
 // LockAll signs every browser out and drops the vault key from memory.
 // Running SSH sessions are left alone.
 func (a *Auth) LockAll(w http.ResponseWriter) {
 	a.mu.Lock()
-	a.sessions = map[string]time.Time{}
+	for _, s := range a.sessions {
+		s.dead = true
+	}
+	a.sessions = map[string]*Session{}
 	a.mu.Unlock()
 	a.vault.Lock()
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})

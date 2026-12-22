@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
 	"strconv"
@@ -49,6 +51,8 @@ func (a *API) Handler() http.Handler {
 
 	authed := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, a.Auth.Require(h)) }
 	authed("POST /api/lock", a.lock)
+	authed("POST /api/passphrase", a.changePassphrase)
+	authed("POST /api/backup", a.backup)
 	authed("POST /api/active", a.active)
 	authed("POST /api/parse", a.parse)
 	authed("POST /api/probe", a.probe)
@@ -169,33 +173,83 @@ func (a *API) setup(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *API) unlock(w http.ResponseWriter, r *http.Request) {
-	var b passBody
-	if !readJSON(w, r, &b) {
-		return
-	}
-	err := a.Auth.TryPassphrase(r.Context(), auth.ClientAddr(r, a.Cloudflare), func() error {
-		return a.Vault.Unlock(b.Passphrase)
-	})
+// tryPassphrase runs check through the shared passphrase throttle and writes
+// the error response if it fails. It reports whether check succeeded.
+func (a *API) tryPassphrase(w http.ResponseWriter, r *http.Request, check func() error) bool {
+	err := a.Auth.TryPassphrase(r.Context(), auth.ClientAddr(r, a.Cloudflare), check)
 	var throttled *auth.ThrottledError
 	switch {
+	case err == nil:
+		return true
 	case errors.As(err, &throttled):
 		wait := throttled.Wait
 		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
 		fail(w, http.StatusTooManyRequests, "throttled", fmt.Sprintf("Too many wrong attempts. Try again in %d min.", int(wait.Minutes())+1))
 	case errors.Is(err, vault.ErrWrongPassphrase):
 		fail(w, http.StatusForbidden, "wrong_passphrase", "That passphrase isn't right.")
+	case errors.Is(err, vault.ErrWeakPassphrase):
+		fail(w, http.StatusBadRequest, "weak_passphrase", "Use at least 8 characters.")
 	case errors.Is(err, vault.ErrNotSetUp):
 		fail(w, http.StatusConflict, "not_set_up", "Cotta hasn't been set up yet.")
-	case err != nil:
-		serverError(w, err) // also when the browser gave up waiting, though nobody reads it then
 	default:
-		if err := a.Auth.Login(w, r); err != nil {
-			serverError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		serverError(w, err) // also when the browser gave up waiting, though nobody reads it then
 	}
+	return false
+}
+
+func (a *API) unlock(w http.ResponseWriter, r *http.Request) {
+	var b passBody
+	if !readJSON(w, r, &b) {
+		return
+	}
+	if !a.tryPassphrase(w, r, func() error { return a.Vault.Unlock(b.Passphrase) }) {
+		return
+	}
+	if err := a.Auth.Login(w, r); err != nil {
+		serverError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (a *API) changePassphrase(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		Current string `json:"current"`
+		New     string `json:"new"`
+	}
+	if !readJSON(w, r, &b) {
+		return
+	}
+	if len(b.New) < 8 {
+		fail(w, http.StatusBadRequest, "weak_passphrase", "Use at least 8 characters.")
+		return
+	}
+	if !a.tryPassphrase(w, r, func() error { return a.Vault.ChangePassphrase(b.Current, b.New) }) {
+		return
+	}
+	keep, err := a.Auth.KeepOnly(w, r)
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	a.Sessions.DetachExcept(keep)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (a *API) backup(w http.ResponseWriter, r *http.Request) {
+	bak, err := a.Store.Backup(r.Context())
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	defer bak.Close()
+	name := fmt.Sprintf("cotta-backup-%s.db", time.Now().Format("2006-01-02"))
+	h := w.Header()
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Content-Length", strconv.FormatInt(bak.Size(), 10))
+	h.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+	h.Set("Cache-Control", "no-store")
+	io.Copy(w, bak)
 }
 
 func (a *API) lock(w http.ResponseWriter, _ *http.Request) {
@@ -840,7 +894,8 @@ func (a *API) attach(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	sub, snap := s.Attach(device(r))
+	sess := a.Auth.Session(r)
+	sub, snap := s.Attach(device(r), sess)
 	if sub == nil {
 		c.Close(closeEnded, "session ended")
 		return
@@ -907,7 +962,7 @@ func (a *API) attach(w http.ResponseWriter, r *http.Request) {
 			s.Resize(sub, msg.Cols, msg.Rows)
 		case "ping":
 			// Also the moment to notice the browser's sign-in has expired.
-			if !a.Auth.Authenticated(r) {
+			if !a.Auth.SessionAlive(sess) {
 				c.Close(closeDropped, "locked")
 				return
 			}

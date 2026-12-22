@@ -3,8 +3,12 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -12,7 +16,12 @@ import (
 
 var ErrNotFound = errors.New("not found")
 
-type Store struct{ db *sql.DB }
+const backupTempPrefix = ".cotta-backup-"
+
+type Store struct {
+	db  *sql.DB
+	dir string
+}
 
 type Host struct {
 	ID          int64
@@ -69,6 +78,11 @@ CREATE TABLE IF NOT EXISTS commands (
 `
 
 func Open(path string) (*Store, error) {
+	dir := ""
+	if path != ":memory:" && !strings.HasPrefix(path, "file::memory:") {
+		dir = filepath.Dir(path)
+		cleanBackupTemps(dir)
+	}
 	// A rollback journal rather than WAL: there is a single connection, so
 	// WAL buys nothing, and it needs shared-memory files that misbehave on
 	// network and FUSE filesystems (NAS shares, Unraid's /mnt/user).
@@ -81,10 +95,82 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, dir: dir}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+func cleanBackupTemps(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), backupTempPrefix) {
+			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+// Backup is a consistent snapshot of the database in a private temporary file.
+// Closing it closes the file handle and removes the temporary directory.
+type Backup struct {
+	f   *os.File
+	dir string
+	sz  int64
+}
+
+func (b *Backup) Read(p []byte) (int, error) { return b.f.Read(p) }
+func (b *Backup) Size() int64                { return b.sz }
+
+func (b *Backup) Close() error {
+	err := b.f.Close()
+	if rerr := os.RemoveAll(b.dir); err == nil {
+		err = rerr
+	}
+	return err
+}
+
+// Backup writes one consistent copy of the database to a private temporary
+// file inside the data folder using SQLite's VACUUM INTO, then returns it open
+// for reading. The SQLite connection is free again before Backup returns, so
+// streaming a slow download never blocks other requests.
+func (s *Store) Backup(ctx context.Context) (*Backup, error) {
+	if s.dir == "" {
+		return nil, errors.New("backups are not available for an in-memory database")
+	}
+	tmpDir, err := os.MkdirTemp(s.dir, backupTempPrefix)
+	if err != nil {
+		return nil, err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		return nil, err
+	}
+	dest := filepath.Join(tmpDir, "cotta.db")
+	if _, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, dest); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(dest, 0o600); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(dest)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	cleanup = false
+	return &Backup{f: f, dir: tmpDir, sz: fi.Size()}, nil
+}
 
 // ---- settings ----
 

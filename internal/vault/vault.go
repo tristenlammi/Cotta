@@ -35,12 +35,19 @@ type header struct {
 }
 
 type Vault struct {
-	st  *store.Store
-	mu  sync.RWMutex
-	dek []byte
+	st   *store.Store
+	opMu sync.Mutex   // serializes Setup, Unlock, Lock and ChangePassphrase
+	mu   sync.RWMutex // protects dek for Encrypt, Decrypt and Unlocked
+	dek  []byte
 }
 
 func New(st *store.Store) *Vault { return &Vault{st: st} }
+
+func zero(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
 
 func (v *Vault) Initialized() (bool, error) {
 	_, err := v.st.GetSetting(settingKey)
@@ -60,56 +67,59 @@ func kek(pass string, h *header) []byte {
 	return argon2.IDKey([]byte(pass), h.Salt, h.Time, h.Memory, h.Threads, chacha20poly1305.KeySize)
 }
 
+func wrapDEK(pass string, dek []byte) ([]byte, error) {
+	h := &header{V: 1, Salt: make([]byte, 16), Time: 3, Memory: 64 * 1024, Threads: 4}
+	if _, err := rand.Read(h.Salt); err != nil {
+		return nil, err
+	}
+	k := kek(pass, h)
+	defer zero(k)
+	wrapped, err := seal(k, "cotta/dek", dek)
+	if err != nil {
+		return nil, err
+	}
+	h.Wrapped = wrapped
+	return json.Marshal(h)
+}
+
+func unwrapDEK(pass string, raw []byte) ([]byte, error) {
+	var h header
+	if err := json.Unmarshal(raw, &h); err != nil {
+		return nil, err
+	}
+	k := kek(pass, &h)
+	defer zero(k)
+	dek, err := open(k, "cotta/dek", h.Wrapped)
+	if err != nil {
+		return nil, ErrWrongPassphrase
+	}
+	return dek, nil
+}
+
 // Setup creates the vault with a fresh data key and leaves it unlocked.
 func (v *Vault) Setup(pass string) error {
 	if len(pass) < 8 {
 		return ErrWeakPassphrase
 	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.opMu.Lock()
+	defer v.opMu.Unlock()
 	if _, err := v.st.GetSetting(settingKey); err == nil {
 		return ErrAlreadySetUp
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	h := &header{V: 1, Salt: make([]byte, 16), Time: 3, Memory: 64 * 1024, Threads: 4}
 	dek := make([]byte, chacha20poly1305.KeySize)
-	if _, err := rand.Read(h.Salt); err != nil {
-		return err
-	}
 	if _, err := rand.Read(dek); err != nil {
 		return err
 	}
-	wrapped, err := seal(kek(pass, h), "cotta/dek", dek)
+	raw, err := wrapDEK(pass, dek)
 	if err != nil {
+		zero(dek)
 		return err
 	}
-	h.Wrapped = wrapped
-	raw, _ := json.Marshal(h)
 	if err := v.st.SetSetting(settingKey, raw); err != nil {
+		zero(dek)
 		return err
-	}
-	v.dek = dek
-	return nil
-}
-
-// Unlock verifies the passphrase and loads the data key into memory. It is
-// also the passphrase check for signing in while already unlocked.
-func (v *Vault) Unlock(pass string) error {
-	raw, err := v.st.GetSetting(settingKey)
-	if errors.Is(err, store.ErrNotFound) {
-		return ErrNotSetUp
-	}
-	if err != nil {
-		return err
-	}
-	var h header
-	if err := json.Unmarshal(raw, &h); err != nil {
-		return err
-	}
-	dek, err := open(kek(pass, &h), "cotta/dek", h.Wrapped)
-	if err != nil {
-		return ErrWrongPassphrase
 	}
 	v.mu.Lock()
 	v.dek = dek
@@ -117,12 +127,63 @@ func (v *Vault) Unlock(pass string) error {
 	return nil
 }
 
+// Unlock verifies the passphrase and loads the data key into memory. It is
+// also the passphrase check for signing in while already unlocked.
+func (v *Vault) Unlock(pass string) error {
+	v.opMu.Lock()
+	defer v.opMu.Unlock()
+	raw, err := v.st.GetSetting(settingKey)
+	if errors.Is(err, store.ErrNotFound) {
+		return ErrNotSetUp
+	}
+	if err != nil {
+		return err
+	}
+	dek, err := unwrapDEK(pass, raw)
+	if err != nil {
+		return err
+	}
+	v.mu.Lock()
+	zero(v.dek)
+	v.dek = dek
+	v.mu.Unlock()
+	return nil
+}
+
+// ChangePassphrase re-wraps the existing data key under next with a fresh salt
+// and nonce, without re-encrypting stored secrets or changing in-memory state.
+// If anything fails, the stored header and memory are left untouched.
+func (v *Vault) ChangePassphrase(current, next string) error {
+	if len(next) < 8 {
+		return ErrWeakPassphrase
+	}
+	v.opMu.Lock()
+	defer v.opMu.Unlock()
+	raw, err := v.st.GetSetting(settingKey)
+	if errors.Is(err, store.ErrNotFound) {
+		return ErrNotSetUp
+	}
+	if err != nil {
+		return err
+	}
+	dek, err := unwrapDEK(current, raw)
+	if err != nil {
+		return err
+	}
+	defer zero(dek)
+	newRaw, err := wrapDEK(next, dek)
+	if err != nil {
+		return err
+	}
+	return v.st.SetSetting(settingKey, newRaw)
+}
+
 // Lock drops the data key from memory.
 func (v *Vault) Lock() {
+	v.opMu.Lock()
+	defer v.opMu.Unlock()
 	v.mu.Lock()
-	for i := range v.dek {
-		v.dek[i] = 0
-	}
+	zero(v.dek)
 	v.dek = nil
 	v.mu.Unlock()
 }
