@@ -107,6 +107,58 @@ h2 { font-size: 18px; font-weight: 800; }
 
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 16px; }
 .grid.running { grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); }
+[hidden] { display: none !important; }
+
+/* ---- all servers: search and groups ---- */
+/* The head stays at the top while the list scrolls under it. */
+.servers-head { position: sticky; top: 0; z-index: 4; background: var(--ground); margin: -10px 0; padding: 10px 0; flex-wrap: nowrap; }
+.servers-title { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; margin-right: auto; }
+.servers-title .total { font-size: 14px; font-weight: 700; color: var(--muted); }
+.servers.pinned { min-height: 100vh; min-height: 100dvh; align-content: start; }
+/* The head reaches 10px above the section: scrolling to the section must leave
+   room for that, or the stuck head covers the top of the line under it. */
+.servers { scroll-margin-top: 10px; }
+.find { flex: 0 1 360px; min-width: 0; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 6px 0 14px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--muted); }
+.find:focus-within { border-color: var(--primary); box-shadow: 0 0 0 3px var(--tint); }
+.find.active { border-color: var(--primary); }
+.find .icon { width: 18px; height: 18px; }
+.find input { flex: 1; min-width: 0; min-height: 40px; border: 0; outline: none; background: transparent; padding: 0; color: var(--ink); font-weight: 600; font-size: 14px; text-overflow: ellipsis; appearance: none; }
+.find input::-webkit-search-cancel-button { display: none; }
+.find kbd { font: 500 12px var(--mono); border: 1px solid var(--border); border-radius: 6px; padding: 1px 7px; margin-right: 8px; }
+.find-clear { display: none; flex: none; width: 36px; height: 36px; padding: 0; align-items: center; justify-content: center; border: 0; border-radius: 50%; background: transparent; color: var(--muted); }
+.find-clear:hover { background: var(--ground); color: var(--ink); }
+.find.active .find-clear { display: inline-flex; }
+.find.active kbd, .find:focus-within kbd { display: none; }
+@media (pointer: coarse) { .find kbd { display: none; } }
+.find-status { font-size: 13px; font-weight: 700; color: var(--muted); overflow-wrap: anywhere; }
+/* Out of the flow when there is nothing to show, but still announced. */
+.find-status.sr { position: absolute; }
+.server-list { display: flex; flex-direction: column; gap: 22px; min-width: 0; }
+.group { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.group.folded + .group.folded { margin-top: -16px; }
+.group h3 { margin: 0; font-size: 15px; min-width: 0; }
+.group-toggle { width: 100%; min-width: 0; min-height: 44px; display: flex; align-items: center; gap: 10px; padding: 0; border: 0; border-bottom: 1px solid var(--border); background: transparent; text-align: left; font-weight: 800; }
+button.group-toggle:hover { border-bottom-color: var(--border-strong); }
+button.group-toggle:hover .group-name { color: var(--primary-strong); }
+.group-toggle .icon { width: 18px; height: 18px; color: var(--muted); }
+.group-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-count { flex: none; min-width: 24px; padding: 1px 8px; border-radius: 999px; background: var(--chrome); color: var(--muted); font-size: 12px; text-align: center; }
+.group-toggle .pill { flex: none; }
+.group-peek { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; color: var(--muted); }
+/* Keyboard focus must not end up under the sticky head or the tab bar. */
+.group-toggle, .server-list .btn { scroll-margin: 80px 0 90px; }
+mark { background: var(--tint); color: inherit; border-radius: 3px; box-shadow: 0 0 0 1px var(--tint); }
+.card-meta.running { color: var(--primary-strong); font-weight: 700; }
+.empty span { max-width: 46ch; overflow-wrap: anywhere; }
+.empty strong { max-width: 100%; overflow-wrap: anywhere; }
+.empty .btn { margin-top: 8px; }
+
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { min-height: 36px; max-width: 100%; padding: 0 14px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); font-weight: 700; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip:hover { border-color: var(--border-strong); }
+.chip[aria-pressed=true] { border-color: var(--primary); background: var(--tint); color: var(--tint-ink); }
+@media (pointer: coarse) { .chip { min-height: 44px; } }
+
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-card); padding: 18px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .card.live { border: 1.5px solid var(--primary); padding: 16px; gap: 12px; }
 .card-head { display: flex; align-items: center; gap: 12px; min-width: 0; }
@@ -115,6 +167,9 @@ h2 { font-size: 18px; font-weight: 800; }
 .card-text strong { font-weight: 800; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-text span { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-text .mono { font-weight: 400; }
+/* A long server name gets a second line, so that two that start alike can be told apart. */
+.server-list .card-text strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; line-height: 1.3; }
+.server-list .card-actions { margin-top: auto; }
 .card-meta { font-size: 12px; font-weight: 600; color: var(--muted); }
 .card-actions { display: flex; gap: 8px; }
 .card-actions .btn.primary { flex: 1; }
@@ -278,6 +333,14 @@ button.crumb:hover { background: var(--ground); color: var(--ink); }
   h1.title { display: none; }
   .quick input { font-size: 15px; padding: 0 8px; }
   .quick .btn { padding: 0 16px; }
+  /* Title and Add on one row, search under them. Only the search row sticks. */
+  .servers-head { flex-wrap: wrap; top: -54px; row-gap: 10px; }
+  .servers-head .find { order: 3; flex: 1 0 100%; }
+  .find input { font-size: 16px; }
+  .find kbd { display: none; }
+  .server-list { gap: 18px; }
+  .group-peek { display: none; }
+  .group.folded + .group.folded { margin-top: -12px; }
   .grid, .grid.running { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .vault-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .vault-actions .btn { flex: 1; }

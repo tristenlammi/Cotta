@@ -35,6 +35,7 @@ type Host struct {
 	HostKey     string // pinned key, authorized_keys format; "" = not yet trusted
 	LastUsedAt  *time.Time
 	CreatedAt   time.Time
+	Group       string // "" = in no group
 }
 
 type Key struct {
@@ -77,6 +78,30 @@ CREATE TABLE IF NOT EXISTS commands (
 );
 `
 
+// addedColumns are the columns tables have gained since they were first made.
+// schema leaves them out, so new and existing databases get them the same way.
+var addedColumns = []struct{ table, column, definition string }{
+	{"hosts", "group_name", "TEXT NOT NULL DEFAULT ''"},
+}
+
+// addColumns adds whichever of addedColumns the database doesn't have yet.
+func addColumns(db *sql.DB) error {
+	for _, c := range addedColumns {
+		// QueryRow lets go of the single connection before ALTER needs it.
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c.table, c.column).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE ` + c.table + ` ADD COLUMN ` + c.column + ` ` + c.definition); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func Open(path string) (*Store, error) {
 	dir := ""
 	if path != ":memory:" && !strings.HasPrefix(path, "file::memory:") {
@@ -92,6 +117,10 @@ func Open(path string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := addColumns(db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -219,7 +248,7 @@ func (s *Store) SetSetting(key string, value []byte) error {
 
 // ---- hosts ----
 
-const hostCols = `id, name, user, host, port, auth_type, key_id, password_enc, host_key, last_used_at, created_at`
+const hostCols = `id, name, user, host, port, auth_type, key_id, password_enc, host_key, last_used_at, created_at, group_name`
 
 type scanner interface{ Scan(dest ...any) error }
 
@@ -227,7 +256,7 @@ func scanHost(r scanner) (*Host, error) {
 	var h Host
 	var keyID, lastUsed sql.NullInt64
 	var created int64
-	if err := r.Scan(&h.ID, &h.Name, &h.User, &h.Host, &h.Port, &h.AuthType, &keyID, &h.PasswordEnc, &h.HostKey, &lastUsed, &created); err != nil {
+	if err := r.Scan(&h.ID, &h.Name, &h.User, &h.Host, &h.Port, &h.AuthType, &keyID, &h.PasswordEnc, &h.HostKey, &lastUsed, &created, &h.Group); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -267,9 +296,9 @@ func (s *Store) GetHost(id int64) (*Host, error) {
 
 func (s *Store) CreateHost(h *Host) error {
 	h.CreatedAt = time.Now()
-	res, err := s.db.Exec(`INSERT INTO hosts(name, user, host, port, auth_type, key_id, password_enc, host_key, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		h.Name, h.User, h.Host, h.Port, h.AuthType, h.KeyID, h.PasswordEnc, h.HostKey, h.CreatedAt.Unix())
+	res, err := s.db.Exec(`INSERT INTO hosts(name, user, host, port, auth_type, key_id, password_enc, host_key, created_at, group_name)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		h.Name, h.User, h.Host, h.Port, h.AuthType, h.KeyID, h.PasswordEnc, h.HostKey, h.CreatedAt.Unix(), h.Group)
 	if err != nil {
 		return err
 	}
@@ -279,8 +308,8 @@ func (s *Store) CreateHost(h *Host) error {
 
 // UpdateHost rewrites the editable fields, including the pinned host key.
 func (s *Store) UpdateHost(h *Host) error {
-	_, err := s.db.Exec(`UPDATE hosts SET name = ?, user = ?, host = ?, port = ?, auth_type = ?, key_id = ?, password_enc = ?, host_key = ? WHERE id = ?`,
-		h.Name, h.User, h.Host, h.Port, h.AuthType, h.KeyID, h.PasswordEnc, h.HostKey, h.ID)
+	_, err := s.db.Exec(`UPDATE hosts SET name = ?, user = ?, host = ?, port = ?, auth_type = ?, key_id = ?, password_enc = ?, host_key = ?, group_name = ? WHERE id = ?`,
+		h.Name, h.User, h.Host, h.Port, h.AuthType, h.KeyID, h.PasswordEnc, h.HostKey, h.Group, h.ID)
 	return err
 }
 
