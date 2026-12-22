@@ -1,7 +1,10 @@
 package api
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -25,6 +28,11 @@ const (
 	// as Cloudflare cap request bodies (100 MB on the lower plans).
 	maxUploadChunk = 32 << 20
 	uploadSuffix   = ".cotta-upload"
+
+	// permBits are the permission and special mode bits preserved when
+	// replacing an existing file. pkg/sftp maps setuid, setgid and sticky
+	// in both Stat/Lstat and Chmod.
+	permBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
 )
 
 type fileEntry struct {
@@ -174,8 +182,12 @@ func (a *API) uploadChunk(w http.ResponseWriter, r *http.Request) {
 
 	var f *sftp.File
 	if offset == 0 {
-		if q.Get("overwrite") != "1" {
-			if _, err := c.Lstat(target); err == nil {
+		if fi, serr := c.Lstat(target); serr == nil {
+			if fi.IsDir() {
+				fail(w, http.StatusConflict, "is_folder", name+" is a folder and can't be replaced by a file.")
+				return
+			}
+			if q.Get("overwrite") != "1" {
 				fail(w, http.StatusConflict, "exists", name+" already exists in that folder.")
 				return
 			}
@@ -215,18 +227,116 @@ func (a *API) uploadChunk(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if q.Get("final") == "1" {
-		// PosixRename replaces the target atomically where the server
-		// supports it; otherwise fall back to remove-then-rename.
-		if err := c.PosixRename(tmp, target); err != nil {
-			c.Remove(target)
-			if err := c.Rename(tmp, target); err != nil {
-				c.Remove(tmp)
-				fileError(w, err)
-				return
-			}
+		if !finishUpload(w, c, dir, name, tmp, target) {
+			return
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"received": offset + n})
+}
+
+// finishUpload moves the finished temporary file into place at target.
+// When overwriting an existing file it copies permission bits onto tmp first,
+// tries an atomic PosixRename, and falls back to a backup-swap so the old file
+// is never deleted before the new one is in place.
+func finishUpload(w http.ResponseWriter, c *sftp.Client, dir, name, tmp, target string) bool {
+	linfo, lerr := c.Lstat(target)
+	if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+		c.Remove(tmp)
+		fileError(w, lerr)
+		return false
+	}
+	targetExists := lerr == nil
+
+	if targetExists {
+		if linfo.IsDir() {
+			c.Remove(tmp)
+			fail(w, http.StatusConflict, "is_folder", name+" is a folder and can't be replaced by a file.")
+			return false
+		}
+		// Copy permission bits from the existing file onto tmp before the swap.
+		// For a symlink, read the linked file's permissions if we can; the swap
+		// still replaces the link itself.
+		var permSource os.FileInfo
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			if sinfo, serr := c.Stat(target); serr == nil && sinfo.Mode().IsRegular() {
+				permSource = sinfo
+			}
+		} else if linfo.Mode().IsRegular() {
+			permSource = linfo
+		}
+		if permSource != nil {
+			// Skip chmod only when the server sent no permissions at all:
+			// a 0000 regular file still has its file-type bits set in the raw mode.
+			if st, ok := permSource.Sys().(*sftp.FileStat); ok && st.Mode != 0 {
+				// Ignore chmod errors: some servers or filesystems refuse them.
+				_ = c.Chmod(tmp, permSource.Mode()&permBits)
+			}
+		}
+	}
+
+	// PosixRename replaces the target atomically where the server supports it.
+	if err := c.PosixRename(tmp, target); err == nil {
+		return true
+	}
+
+	if !targetExists {
+		if err := c.Rename(tmp, target); err != nil {
+			c.Remove(tmp)
+			fileError(w, err)
+			return false
+		}
+		return true
+	}
+
+	// Fallback: move the old file to an unused backup name in the same folder,
+	// move tmp into place, then remove the backup.
+	backupName, backupPath, err := unusedBackupName(c, dir, name)
+	if err != nil {
+		c.Remove(tmp)
+		fileError(w, err)
+		return false
+	}
+	if err := c.Rename(target, backupPath); err != nil {
+		c.Remove(tmp)
+		fileError(w, err)
+		return false
+	}
+
+	if err := c.Rename(tmp, target); err != nil {
+		if rerr := c.Rename(backupPath, target); rerr != nil {
+			// Leave both backup and tmp intact so neither version is lost.
+			fail(w, http.StatusBadGateway, "file_error",
+				fmt.Sprintf("Couldn't replace %s, and restoring the old file also failed (%v). The old file was kept as %s.", name, rerr, backupName))
+			return false
+		}
+		c.Remove(tmp)
+		fileError(w, err)
+		return false
+	}
+
+	// The new file is in place; failing to delete the backup doesn't undo the upload.
+	_ = c.Remove(backupPath)
+	return true
+}
+
+// unusedBackupName picks a hidden name in dir that does not currently exist.
+func unusedBackupName(c *sftp.Client, dir, name string) (string, string, error) {
+	var b [6]byte
+	for range 16 {
+		if _, err := rand.Read(b[:]); err != nil {
+			return "", "", err
+		}
+		backupName := "." + name + ".cotta-backup-" + hex.EncodeToString(b[:])
+		backupPath := path.Join(dir, backupName)
+		_, err := c.Lstat(backupPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return backupName, backupPath, nil
+		}
+		if err != nil {
+			return "", "", err
+		}
+	}
+	return "", "", errors.New("couldn't pick an unused backup name")
 }
 
 func (a *API) makeDir(w http.ResponseWriter, r *http.Request) {
