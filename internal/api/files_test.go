@@ -373,6 +373,25 @@ func TestUploadPermissions(t *testing.T) {
 		}
 	})
 
+	t.Run("preserves 0000 mode on overwrite", func(t *testing.T) {
+		h := newHarness(t)
+		prefix := startSession(t, h)
+		h.do("POST", prefix+"/files/mkdir", map[string]any{"dir": "/", "name": "etc"})
+		h.upload(prefix, "/etc", "shadow", 0, true, false, []byte("old-secret"))
+		h.ssh.SetMode("/etc/shadow", 0)
+
+		if code, out := h.upload(prefix, "/etc", "shadow", 0, true, true, []byte("new-secret")); code != http.StatusOK {
+			t.Fatalf("overwrite: %d %v", code, out)
+		}
+		got, ok := h.ssh.Mode("/etc/shadow")
+		if !ok || got != 0 {
+			t.Fatalf("mode after overwrite = %04o (ok=%v), want 0000", got, ok)
+		}
+		if content := h.download(prefix, "/etc/shadow"); content != "new-secret" {
+			t.Fatalf("content = %q, want new-secret", content)
+		}
+	})
+
 	t.Run("chmod refused does not fail upload", func(t *testing.T) {
 		h := newHarness(t)
 		prefix := startSession(t, h)

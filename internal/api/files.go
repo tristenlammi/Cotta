@@ -265,9 +265,11 @@ func finishUpload(w http.ResponseWriter, c *sftp.Client, dir, name, tmp, target 
 			permSource = linfo
 		}
 		if permSource != nil {
-			if mode := permSource.Mode() & permBits; mode != 0 {
+			// Skip chmod only when the server sent no permissions at all:
+			// a 0000 regular file still has its file-type bits set in the raw mode.
+			if st, ok := permSource.Sys().(*sftp.FileStat); ok && st.Mode != 0 {
 				// Ignore chmod errors: some servers or filesystems refuse them.
-				_ = c.Chmod(tmp, mode)
+				_ = c.Chmod(tmp, permSource.Mode()&permBits)
 			}
 		}
 	}
