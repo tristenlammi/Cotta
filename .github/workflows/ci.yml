@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer run on the same branch cancels the older one. Each run on main gets a
+# group of its own, so none of them is ever cancelled, not even while waiting.
+concurrency:
+  group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go vet and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go vet ./...
+      - run: go test ./...
+      - name: go test with the race detector
+        run: go test -race ./...
+        env:
+          CGO_ENABLED: "1"
+
+  scripts:
+    name: JavaScript and shell syntax
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      # One file per command: both tools only check the first file they are given.
+      - run: node --check web/static/app.js
+      - run: node --check web/static/theme.js
+      - run: sh -n install.sh
+      - run: sh -n update.sh
+
+  docker:
+    name: Docker image starts healthy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the image
+        run: docker build -t cotta:ci .
+      - name: Start it and wait for the health check
+        run: |
+          docker run -d --name cotta cotta:ci
+          for _ in $(seq 35); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' cotta)
+            if [ "$status" = healthy ]; then exit 0; fi
+            sleep 2
+          done
+          echo "Not healthy after 70 seconds (status: $status)"
+          docker logs cotta
+          exit 1
+      - name: Remove the container
+        if: always()
+        run: docker rm --force --volumes cotta
