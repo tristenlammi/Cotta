@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -507,5 +508,226 @@ func assertNoBackupTemps(t *testing.T, dir string) {
 			t.Fatalf("temporary backup entry left behind: %s", leftover)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func sendHandler(h *harness, method, path, body string, https bool, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set("X-Cotta", "1")
+	if https {
+		r.Header.Set("X-Forwarded-Proto", "https")
+	}
+	for _, c := range cookies {
+		r.AddCookie(c)
+	}
+	w := httptest.NewRecorder()
+	h.api.Handler().ServeHTTP(w, r)
+	return w
+}
+
+func TestChangePassphraseOverHTTPS(t *testing.T) {
+	h := newHarness(t)
+
+	// Browser A sets up over HTTPS and gets cotta_session_https (Secure).
+	wSetup := sendHandler(h, "POST", "/api/setup", `{"passphrase":"old-passphrase"}`, true)
+	if wSetup.Code != http.StatusOK {
+		t.Fatalf("setup: %d %s", wSetup.Code, wSetup.Body)
+	}
+	oldA := wSetup.Result().Cookies()[0]
+	if oldA.Name != "cotta_session_https" || !oldA.Secure {
+		t.Fatalf("setup cookie = %+v, want Secure cotta_session_https", oldA)
+	}
+
+	// Browser B signs in over HTTPS.
+	wB := sendHandler(h, "POST", "/api/unlock", `{"passphrase":"old-passphrase"}`, true)
+	if wB.Code != http.StatusOK {
+		t.Fatalf("browser B unlock: %d %s", wB.Code, wB.Body)
+	}
+	cookieB := wB.Result().Cookies()[0]
+
+	// Browser A changes passphrase over HTTPS.
+	wChange := sendHandler(h, "POST", "/api/passphrase", `{"current":"old-passphrase","new":"new-passphrase"}`, true, oldA)
+	if wChange.Code != http.StatusOK {
+		t.Fatalf("change passphrase: %d %s", wChange.Code, wChange.Body)
+	}
+	newA := wChange.Result().Cookies()[0]
+	if newA.Name != "cotta_session_https" || !newA.Secure {
+		t.Fatalf("rotated cookie = %+v, want Secure cotta_session_https", newA)
+	}
+	if newA.Value == oldA.Value {
+		t.Fatal("expected a fresh session token")
+	}
+
+	// Old token and other browser are refused; new cookie stays signed in.
+	if w := sendHandler(h, "GET", "/api/sessions", "", true, oldA); w.Code != http.StatusUnauthorized {
+		t.Errorf("old token: got %d, want 401", w.Code)
+	}
+	if w := sendHandler(h, "GET", "/api/sessions", "", true, cookieB); w.Code != http.StatusUnauthorized {
+		t.Errorf("browser B: got %d, want 401", w.Code)
+	}
+	if w := sendHandler(h, "GET", "/api/sessions", "", true, newA); w.Code != http.StatusOK {
+		t.Errorf("browser A with new cookie: got %d, want 200", w.Code)
+	}
+}
+
+func TestChangePassphraseMixedCookieNames(t *testing.T) {
+	h := newHarness(t)
+
+	// Browser A signs in over HTTPS (cotta_session_https); Browser B over plain HTTP.
+	wSetup := sendHandler(h, "POST", "/api/setup", `{"passphrase":"passphrase-1"}`, true)
+	tok1 := wSetup.Result().Cookies()[0]
+	wB := sendHandler(h, "POST", "/api/unlock", `{"passphrase":"passphrase-1"}`, false)
+	cookieB := wB.Result().Cookies()[0]
+
+	// Proxy sends the passphrase-change request as plain HTTP while browser carries cotta_session_https.
+	wChange1 := sendHandler(h, "POST", "/api/passphrase", `{"current":"passphrase-1","new":"passphrase-2"}`, false, tok1)
+	if wChange1.Code != http.StatusOK {
+		t.Fatalf("HTTPS->HTTP change: %d %s", wChange1.Code, wChange1.Body)
+	}
+	tok2 := wChange1.Result().Cookies()[0]
+	if tok2.Name != "cotta_session" || tok2.Secure {
+		t.Fatalf("rotated plain cookie = %+v, want non-Secure cotta_session", tok2)
+	}
+	if w := sendHandler(h, "GET", "/api/sessions", "", true, tok1); w.Code != http.StatusUnauthorized {
+		t.Errorf("old HTTPS token alone: got %d, want 401", w.Code)
+	}
+	if w := sendHandler(h, "GET", "/api/sessions", "", false, cookieB); w.Code != http.StatusUnauthorized {
+		t.Errorf("browser B: got %d, want 401", w.Code)
+	}
+	// Browser sends both the stale Secure cookie it couldn't overwrite and the new plain cookie.
+	if w := sendHandler(h, "GET", "/api/sessions", "", false, tok1, tok2); w.Code != http.StatusOK {
+		t.Errorf("stale HTTPS + new HTTP cookies: got %d, want 200", w.Code)
+	}
+
+	// Reverse direction: signed in under cotta_session, change arrives over HTTPS.
+	wChange2 := sendHandler(h, "POST", "/api/passphrase", `{"current":"passphrase-2","new":"passphrase-3"}`, true, tok2)
+	if wChange2.Code != http.StatusOK {
+		t.Fatalf("HTTP->HTTPS change: %d %s", wChange2.Code, wChange2.Body)
+	}
+	tok3 := wChange2.Result().Cookies()[0]
+	if tok3.Name != "cotta_session_https" || !tok3.Secure {
+		t.Fatalf("rotated HTTPS cookie = %+v, want Secure cotta_session_https", tok3)
+	}
+	if w := sendHandler(h, "GET", "/api/sessions", "", false, tok2); w.Code != http.StatusUnauthorized {
+		t.Errorf("old plain token alone: got %d, want 401", w.Code)
+	}
+	if w := sendHandler(h, "GET", "/api/sessions", "", true, tok2, tok3); w.Code != http.StatusOK {
+		t.Errorf("stale HTTP + new HTTPS cookies: got %d, want 200", w.Code)
+	}
+}
+
+func TestChangePassphraseExpiredCallerSignsOutEveryone(t *testing.T) {
+	var offset atomic.Int64
+	var expireAfterCheck atomic.Bool
+	start := time.Now()
+	h := newHarnessAt(t, func() time.Time {
+		cur := start.Add(time.Duration(offset.Load()))
+		if expireAfterCheck.CompareAndSwap(true, false) {
+			// Let the first check (Auth.Require) see the live time, then expire A before KeepOnly.
+			offset.Add(int64(25 * time.Minute))
+		}
+		return cur
+	})
+	ctx := context.Background()
+
+	// Browser A sets up at t=0.
+	if code, _ := h.do("POST", "/api/setup", map[string]any{"passphrase": "old-passphrase"}); code != http.StatusOK {
+		t.Fatalf("setup: %d", code)
+	}
+	host, port := h.sshHostPort()
+	_, probe := h.do("POST", "/api/probe", map[string]any{"host": host, "port": port})
+	_, savedHost := h.do("POST", "/api/hosts", map[string]any{
+		"name": "demo", "user": "demo", "host": host, "port": port,
+		"authType": "password", "password": "s3cret-pw", "hostKey": probe["hostKey"],
+	})
+	code, sess := h.do("POST", "/api/sessions", map[string]any{"hostId": savedHost["id"], "cols": 80, "rows": 24})
+	if code != http.StatusCreated {
+		t.Fatalf("create session: %d %v", code, sess)
+	}
+	id := sess["id"].(string)
+
+	// At t=40m, Browser B signs in and both browsers attach to the running session.
+	offset.Add(int64(40 * time.Minute))
+	browserB := h.newBrowser()
+	if res, body := doWith(t, browserB, h.srv.URL, "POST", "/api/unlock", map[string]any{"passphrase": "old-passphrase"}); res.StatusCode != http.StatusOK {
+		t.Fatalf("browser B unlock: %d %v", res.StatusCode, body)
+	}
+	wsA, waitA := attachWith(t, h.client, h.srv.URL, id)
+	defer wsA.CloseNow()
+	waitA("$ ")
+	wsB, waitB := attachWith(t, browserB, h.srv.URL, id)
+	defer wsB.CloseNow()
+	waitB("$ ")
+
+	// Browser A passes Auth.Require at t=40m, then expires (t=65m) before KeepOnly runs while B is only 25m old.
+	expireAfterCheck.Store(true)
+	if code, body := h.do("POST", "/api/passphrase", map[string]any{"current": "old-passphrase", "new": "new-passphrase"}); code != http.StatusOK {
+		t.Fatalf("change passphrase: %d %v", code, body)
+	}
+
+	// Both browsers are signed out and both terminals are detached with 4001; shell stays running.
+	if res, _ := doWith(t, browserB, h.srv.URL, "GET", "/api/sessions", nil); res.StatusCode != http.StatusUnauthorized {
+		t.Errorf("browser B after expired caller change: got %d, want 401", res.StatusCode)
+	}
+	if code, _ := h.do("GET", "/api/sessions", nil); code != http.StatusUnauthorized {
+		t.Errorf("browser A after expiring mid-change: got %d, want 401", code)
+	}
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for name, ws := range map[string]*websocket.Conn{"A": wsA, "B": wsB} {
+		for {
+			if _, _, err := ws.Read(rctx); err != nil {
+				if websocket.CloseStatus(err) != 4001 {
+					t.Errorf("browser %s socket closed with %v, want 4001", name, err)
+				}
+				break
+			}
+		}
+	}
+	if n := len(h.mgr.List()); n != 1 {
+		t.Errorf("running shells = %d, want 1", n)
+	}
+	if code, _ := h.do("POST", "/api/unlock", map[string]any{"passphrase": "new-passphrase"}); code != http.StatusOK {
+		t.Errorf("unlock with new passphrase: got %d, want 200", code)
+	}
+}
+
+func TestAttachRefusesExpiredSession(t *testing.T) {
+	var offset atomic.Int64
+	var expireAfterCheck atomic.Bool
+	start := time.Now()
+	h := newHarnessAt(t, func() time.Time {
+		cur := start.Add(time.Duration(offset.Load()))
+		if expireAfterCheck.CompareAndSwap(true, false) {
+			offset.Add(int64(65 * time.Minute))
+		}
+		return cur
+	})
+
+	h.do("POST", "/api/setup", map[string]any{"passphrase": "old-passphrase"})
+	host, port := h.sshHostPort()
+	_, probe := h.do("POST", "/api/probe", map[string]any{"host": host, "port": port})
+	_, savedHost := h.do("POST", "/api/hosts", map[string]any{
+		"name": "demo", "user": "demo", "host": host, "port": port,
+		"authType": "password", "password": "s3cret-pw", "hostKey": probe["hostKey"],
+	})
+	_, sess := h.do("POST", "/api/sessions", map[string]any{"hostId": savedHost["id"], "cols": 80, "rows": 24})
+	id := sess["id"].(string)
+
+	// Pass Auth.Require, then expire before attach calls Auth.Session(r).
+	expireAfterCheck.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(h.srv.URL, "http") + "/api/sessions/" + id + "/ws"
+	c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPClient: h.client})
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer c.CloseNow()
+	if _, _, err := c.Read(ctx); websocket.CloseStatus(err) != 4001 {
+		t.Fatalf("attach with nil session closed with %v, want 4001", err)
+	}
+	if s := h.mgr.Get(id); s == nil || s.Attached() != 0 {
+		t.Fatalf("session attached count = %v, want 0", s.Attached())
 	}
 }

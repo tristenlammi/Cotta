@@ -302,3 +302,145 @@ func TestVaultLocksWhenNobodyIsSignedIn(t *testing.T) {
 		t.Error("still unlocked after the last session expired")
 	}
 }
+
+func signInProto(t *testing.T, a *Auth, https bool) (*http.Cookie, *http.Request) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	login := httptest.NewRequest("POST", "/api/unlock", nil)
+	if https {
+		login.Header.Set("X-Forwarded-Proto", "https")
+	}
+	if err := a.Login(w, login); err != nil {
+		t.Fatal(err)
+	}
+	c := w.Result().Cookies()[0]
+	r := httptest.NewRequest("GET", "/api/sessions", nil)
+	r.AddCookie(c)
+	return c, r
+}
+
+func TestKeepOnlyHTTPSAndMixedCookieNames(t *testing.T) {
+	t.Run("HTTPS stays HTTPS", func(t *testing.T) {
+		a, _ := newAuth(t)
+		oldA, reqA := signInProto(t, a, true)
+		_, reqB := signInProto(t, a, true)
+		sessA := a.Session(reqA)
+		sessB := a.Session(reqB)
+		if oldA.Name != cookieNameHTTPS || !oldA.Secure {
+			t.Fatalf("login cookie = %+v, want Secure %s", oldA, cookieNameHTTPS)
+		}
+
+		w := httptest.NewRecorder()
+		changeReq := httptest.NewRequest("POST", "/api/passphrase", nil)
+		changeReq.Header.Set("X-Forwarded-Proto", "https")
+		changeReq.AddCookie(oldA)
+		kept, err := a.KeepOnly(w, changeReq)
+		if err != nil || kept != sessA {
+			t.Fatalf("KeepOnly: got (%v, %v), want (%v, nil)", kept, err, sessA)
+		}
+		newA := w.Result().Cookies()[0]
+		if newA.Name != cookieNameHTTPS || !newA.Secure || newA.Value == oldA.Value {
+			t.Fatalf("rotated cookie = %+v, want fresh Secure %s", newA, cookieNameHTTPS)
+		}
+		if a.Authenticated(reqA) {
+			t.Error("old HTTPS token still accepted")
+		}
+		if a.Authenticated(reqB) || a.SessionAlive(sessB) {
+			t.Error("other browser still signed in")
+		}
+		nextReq := httptest.NewRequest("GET", "/api/sessions", nil)
+		nextReq.AddCookie(newA)
+		if !a.Authenticated(nextReq) || !a.SessionAlive(sessA) {
+			t.Error("caller not signed in with rotated HTTPS cookie")
+		}
+	})
+
+	t.Run("HTTPS sign-in rotated on plain HTTP request", func(t *testing.T) {
+		a, _ := newAuth(t)
+		oldA, reqOldOnly := signInProto(t, a, true)
+		_, reqB := signInProto(t, a, false)
+		sessA := a.Session(reqOldOnly)
+
+		w := httptest.NewRecorder()
+		changeReq := httptest.NewRequest("POST", "/api/passphrase", nil)
+		changeReq.AddCookie(oldA)
+		kept, err := a.KeepOnly(w, changeReq)
+		if err != nil || kept != sessA {
+			t.Fatalf("KeepOnly: got (%v, %v), want (%v, nil)", kept, err, sessA)
+		}
+		newA := w.Result().Cookies()[0]
+		if newA.Name != cookieName || newA.Secure || newA.Value == oldA.Value {
+			t.Fatalf("rotated cookie = %+v, want fresh non-Secure %s", newA, cookieName)
+		}
+		if a.Authenticated(reqOldOnly) {
+			t.Error("old HTTPS token still accepted")
+		}
+		if a.Authenticated(reqB) {
+			t.Error("other browser still signed in")
+		}
+		// Browser still sends the stale Secure cookie alongside the new plain cookie.
+		both := httptest.NewRequest("GET", "/api/sessions", nil)
+		both.AddCookie(oldA)
+		both.AddCookie(newA)
+		if !a.Authenticated(both) {
+			t.Error("browser sending stale HTTPS cookie plus new HTTP cookie was rejected")
+		}
+	})
+
+	t.Run("plain HTTP sign-in rotated on HTTPS request", func(t *testing.T) {
+		a, _ := newAuth(t)
+		oldA, reqOldOnly := signInProto(t, a, false)
+		_, reqB := signInProto(t, a, true)
+		sessA := a.Session(reqOldOnly)
+
+		w := httptest.NewRecorder()
+		changeReq := httptest.NewRequest("POST", "/api/passphrase", nil)
+		changeReq.Header.Set("X-Forwarded-Proto", "https")
+		changeReq.AddCookie(oldA)
+		kept, err := a.KeepOnly(w, changeReq)
+		if err != nil || kept != sessA {
+			t.Fatalf("KeepOnly: got (%v, %v), want (%v, nil)", kept, err, sessA)
+		}
+		newA := w.Result().Cookies()[0]
+		if newA.Name != cookieNameHTTPS || !newA.Secure || newA.Value == oldA.Value {
+			t.Fatalf("rotated cookie = %+v, want fresh Secure %s", newA, cookieNameHTTPS)
+		}
+		if a.Authenticated(reqOldOnly) {
+			t.Error("old plain HTTP token still accepted")
+		}
+		if a.Authenticated(reqB) {
+			t.Error("other browser still signed in")
+		}
+		both := httptest.NewRequest("GET", "/api/sessions", nil)
+		both.AddCookie(oldA)
+		both.AddCookie(newA)
+		if !a.Authenticated(both) {
+			t.Error("browser sending stale HTTP cookie plus new HTTPS cookie was rejected")
+		}
+	})
+}
+
+func TestKeepOnlyExpiredCallerStillSignsOutOthers(t *testing.T) {
+	a, c := newAuth(t)
+	oldA, reqA := signInProto(t, a, true)
+	sessA := a.Session(reqA)
+	c.advance(40 * time.Minute)
+	_, reqB := signInProto(t, a, true)
+	sessB := a.Session(reqB)
+	c.advance(25 * time.Minute) // A is now expired (65m > 1h); B is still live (25m)
+
+	w := httptest.NewRecorder()
+	changeReq := httptest.NewRequest("POST", "/api/passphrase", nil)
+	changeReq.Header.Set("X-Forwarded-Proto", "https")
+	changeReq.AddCookie(oldA)
+	kept, err := a.KeepOnly(w, changeReq)
+	if err != nil || kept != nil {
+		t.Fatalf("KeepOnly with expired caller: got (%v, %v), want (nil, nil)", kept, err)
+	}
+	if a.Authenticated(reqA) || a.SessionAlive(sessA) {
+		t.Error("expired caller still signed in")
+	}
+	if a.Authenticated(reqB) || a.SessionAlive(sessB) {
+		t.Error("other browser was not signed out when caller expired during passphrase change")
+	}
+}

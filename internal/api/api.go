@@ -229,10 +229,15 @@ func (a *API) changePassphrase(w http.ResponseWriter, r *http.Request) {
 	}
 	keep, err := a.Auth.KeepOnly(w, r)
 	if err != nil {
+		a.Sessions.DetachAll()
 		serverError(w, err)
 		return
 	}
-	a.Sessions.DetachExcept(keep)
+	if keep == nil {
+		a.Sessions.DetachAll()
+	} else {
+		a.Sessions.DetachExcept(keep)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -895,6 +900,10 @@ func (a *API) attach(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	sess := a.Auth.Session(r)
+	if sess == nil {
+		c.Close(closeDropped, "locked")
+		return
+	}
 	sub, snap := s.Attach(device(r), sess)
 	if sub == nil {
 		c.Close(closeEnded, "session ended")

@@ -10,10 +10,17 @@ import (
 	"sync"
 	"time"
 
+	"cotta/internal/tlsx"
 	"cotta/internal/vault"
 )
 
-const cookieName = "cotta_session"
+// The session cookie has another name over HTTPS. Browsers don't let a plain
+// HTTP page replace a Secure cookie, so with one name, turning HTTPS off
+// would leave people unable to sign in.
+const (
+	cookieName      = "cotta_session"
+	cookieNameHTTPS = "cotta_session_https"
+)
 
 // cookieAge only has to outlast the idle lock: the server decides when a
 // session ends, and after that its cookie is worthless. 400 days is the most
@@ -93,7 +100,7 @@ func (a *Auth) sweep() {
 }
 
 func isHTTPS(r *http.Request) bool {
-	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
+	return r.TLS != nil || tlsx.ForwardedHTTPS(r)
 }
 
 func newToken() (string, error) {
@@ -105,11 +112,22 @@ func newToken() (string, error) {
 }
 
 func setSessionCookie(w http.ResponseWriter, r *http.Request, tok string) {
+	name := cookieName
+	https := isHTTPS(r)
+	if https {
+		name = cookieNameHTTPS
+	}
 	http.SetCookie(w, &http.Cookie{
-		Name: cookieName, Value: tok, Path: "/",
-		HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: isHTTPS(r),
+		Name: name, Value: tok, Path: "/",
+		HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: https,
 		MaxAge: int(cookieAge.Seconds()),
 	})
+}
+
+func clearSessionCookies(w http.ResponseWriter) {
+	for _, name := range []string{cookieNameHTTPS, cookieName} {
+		http.SetCookie(w, &http.Cookie{Name: name, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	}
 }
 
 // Login issues a browser session cookie. Call only after the passphrase has
@@ -129,28 +147,26 @@ func (a *Auth) Login(w http.ResponseWriter, r *http.Request) error {
 
 // KeepOnly signs every other browser out and issues a fresh session cookie to
 // the browser that made r. It returns that browser's Session so its open
-// terminals can be kept while every other browser's are detached. If r's
-// session is already gone or the vault is locked, it returns nil without
-// issuing a cookie.
+// terminals can be kept while every other browser's are detached. If r's own
+// session is already gone or expired, or the vault is locked, every browser is
+// signed out (including the caller) and nil is returned without issuing a
+// cookie.
 func (a *Auth) KeepOnly(w http.ResponseWriter, r *http.Request) (*Session, error) {
-	c, err := r.Cookie(cookieName)
-	if err != nil || !a.vault.Unlocked() {
-		return nil, nil
-	}
 	tok, err := newToken()
-	if err != nil {
-		return nil, err
-	}
 	a.mu.Lock()
 	now := a.now()
-	cur, ok := a.sessions[c.Value]
-	if !ok || now.Sub(cur.used) > a.idle || !a.vault.Unlocked() {
-		if ok {
-			cur.dead = true
-			delete(a.sessions, c.Value)
+	var cur *Session
+	if err == nil && a.vault.Unlocked() {
+		cur = a.lookupLocked(r, now, false)
+	}
+	if cur == nil {
+		for _, s := range a.sessions {
+			s.dead = true
 		}
+		a.sessions = map[string]*Session{}
 		a.mu.Unlock()
-		return nil, nil
+		clearSessionCookies(w)
+		return nil, err
 	}
 	for _, s := range a.sessions {
 		if s != cur {
@@ -199,25 +215,36 @@ func (a *Auth) Authenticated(r *http.Request) bool { return a.lookup(r, false) !
 func (a *Auth) Renew(r *http.Request) bool { return a.lookup(r, true) != nil }
 
 func (a *Auth) lookup(r *http.Request, renew bool) *Session {
-	c, err := r.Cookie(cookieName)
-	if err != nil || !a.vault.Unlocked() {
+	if !a.vault.Unlocked() {
 		return nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	now := a.now()
-	s, ok := a.sessions[c.Value]
-	if !ok || now.Sub(s.used) > a.idle {
-		if ok {
-			s.dead = true
-			delete(a.sessions, c.Value)
+	return a.lookupLocked(r, a.now(), renew)
+}
+
+func (a *Auth) lookupLocked(r *http.Request, now time.Time, renew bool) *Session {
+	// Either name will do: some proxies announce requests differently from the
+	// page that signed in.
+	for _, name := range []string{cookieNameHTTPS, cookieName} {
+		c, err := r.Cookie(name)
+		if err != nil {
+			continue
 		}
-		return nil
+		s, ok := a.sessions[c.Value]
+		if !ok || now.Sub(s.used) > a.idle {
+			if ok {
+				s.dead = true
+				delete(a.sessions, c.Value)
+			}
+			continue
+		}
+		if renew {
+			s.used = now
+		}
+		return s
 	}
-	if renew {
-		s.used = now
-	}
-	return s
+	return nil
 }
 
 // LockAll signs every browser out and drops the vault key from memory.
@@ -230,7 +257,7 @@ func (a *Auth) LockAll(w http.ResponseWriter) {
 	a.sessions = map[string]*Session{}
 	a.mu.Unlock()
 	a.vault.Lock()
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	clearSessionCookies(w)
 }
 
 // Require rejects unauthenticated requests.

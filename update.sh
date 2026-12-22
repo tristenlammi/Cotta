@@ -29,8 +29,18 @@ fi
 # --- settings in .env ---
 [ -f .env ] || { cp .env.example .env; chmod 600 .env; }
 
-# Read a value from .env without executing the file.
-setting() { sed -n "s/^$1=//p" .env | tail -n 1; }
+# Read a value from .env without executing the file, the way Docker compose
+# does: without surrounding quotes or spaces, a comment after it, or a
+# Windows line ending.
+setting() {
+	value="$(sed -n "s/^$1=//p" .env | tail -n 1 | tr -d '\r' | sed 's/^[[:space:]]*//')"
+	case "$value" in
+		\"*\"*) value="${value#\"}" && value="${value%%\"*}" ;;
+		\'*\'*) value="${value#\'}" && value="${value%%\'*}" ;;
+		*) value="$(printf '%s\n' "$value" | sed -e 's/ #.*$//' -e 's/[[:space:]]*$//')" ;;
+	esac
+	printf '%s\n' "$value"
+}
 
 # Set KEY to VALUE in .env, replacing an existing line or adding one.
 set_setting() {
@@ -39,9 +49,18 @@ set_setting() {
 		cat .env.tmp > .env
 		rm -f .env.tmp
 	else
+		# Don't join onto a last line that has no line break.
+		[ -z "$(tail -c 1 .env)" ] || echo >> .env
 		printf '%s=%s\n' "$1" "$2" >> .env
 	fi
 }
+
+# An earlier version could write a line here that compose can't read, which
+# made every docker compose command fail. Empty it before the first one; it is
+# filled in again below.
+if sed -n 's/^COTTA_HTTPS_DETECTED=//p' .env | tr -d '\r' | grep -q '[^A-Za-z0-9.:,-]'; then
+	set_setting COTTA_HTTPS_DETECTED ""
+fi
 
 # --- data folder ---
 # Cotta's database lives in ./data, next to this script. The container does
@@ -124,35 +143,95 @@ elif [ -z "$(docker compose ps --status running -q cotta 2>/dev/null)" ] && port
 	echo "Port $TAKEN is already in use on this machine, so Cotta will use $PORT (saved in .env)."
 fi
 
-# --- start ---
-say "Building and starting Cotta"
-if [ -n "$(setting TUNNEL_TOKEN)" ]; then
-	docker compose --profile tunnel up -d --build
-else
-	docker compose up -d --build
-fi
-
+# --- names for the HTTPS certificate ---
+# The container can't see this machine's name or network address, so they are
+# passed in through .env. Only COTTA_HTTPS_DETECTED is written here; names
+# added by hand live in COTTA_HTTPS_NAMES.
 BIND="$(setting COTTA_BIND)"
 BIND="${BIND:-0.0.0.0}"
 
 # This machine's address on the local network, if we can tell.
 lan_ip() {
-	ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1
+	found="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)"
+	[ -n "$found" ] || found="$(hostname -I 2>/dev/null | awk '{print $1}')"
+	[ -n "$found" ] || found="$(ifconfig 2>/dev/null | sed -n 's/.*inet \(addr:\)\{0,1\}\([0-9.]*\).*/\2/p' | grep -v '^127\.' | head -n 1)"
+	echo "$found"
 }
+
+case "$BIND" in
+	0.0.0.0 | 127.0.0.1 | *:* | *[!0-9a-fA-F.:]*) HOST_IP="$(lan_ip)" ;;
+	*) HOST_IP="$BIND" ;; # answers on this one address only
+esac
+
+# Without an address (network down?) keep what was found last time.
+if [ -n "$HOST_IP" ] || [ -z "$(setting COTTA_HTTPS_DETECTED)" ]; then
+	DETECTED="$HOST_IP"
+	FULL_NAME="$(uname -n | tr 'A-Z' 'a-z')"
+	SHORT_NAME="${FULL_NAME%%.*}"
+	case "$FULL_NAME" in
+		'' | localhost* | *[!a-z0-9.-]*) ;; # nothing a certificate can hold
+		"$SHORT_NAME") DETECTED="$DETECTED,$SHORT_NAME,$SHORT_NAME.local" ;;
+		*) DETECTED="$DETECTED,$SHORT_NAME,$SHORT_NAME.local,$FULL_NAME" ;;
+	esac
+	DETECTED="${DETECTED#,}"
+	[ "$DETECTED" = "$(setting COTTA_HTTPS_DETECTED)" ] || set_setting COTTA_HTTPS_DETECTED "$DETECTED"
+fi
+
+# --- start ---
+# Always recreate: Docker doesn't notice changes inside the data folder, such
+# as another certificate, and would leave the old Cotta running.
+say "Building and starting Cotta"
+if [ -n "$(setting TUNNEL_TOKEN)" ]; then
+	docker compose --profile tunnel up -d --build --force-recreate
+else
+	docker compose up -d --build --force-recreate
+fi
+
+# Wait until it answers, so that a problem shows up here and not only in the
+# browser.
+tries=0
+until docker compose exec -T cotta /cotta healthcheck </dev/null >/dev/null 2>&1; do
+	tries=$((tries + 1))
+	if [ "$tries" -ge 30 ]; then
+		say "Cotta's last messages"
+		docker compose logs --tail 20 cotta </dev/null || true
+		die "Cotta was started but doesn't answer. The messages above say why. Your data and .env were kept."
+	fi
+	sleep 1
+done
+
+case "$(setting COTTA_HTTPS | tr 'A-Z' 'a-z')" in
+	off | false | no | 0) SCHEME=http ;;
+	*) SCHEME=https ;;
+esac
+# Empty when HTTPS is off or uses your own certificate.
+FINGERPRINT="$(docker compose exec -T cotta /cotta fingerprint </dev/null 2>/dev/null || true)"
 
 say "Cotta is running."
 if [ "$BIND" = "127.0.0.1" ]; then
-	echo "Open http://localhost:$PORT on this machine and enter your master passphrase."
+	ADDRESS="$SCHEME://localhost:$PORT"
+	echo "Open $ADDRESS on this machine and enter your master passphrase."
+	[ "$SCHEME" = http ] || echo "http://localhost:$PORT works too: it never leaves this machine."
 	echo
 	echo "It only answers on this machine. To reach it from your network, set"
 	echo "COTTA_BIND=0.0.0.0 in .env here and run ./update.sh again."
 else
-	HOST_IP="$(lan_ip)"
-	[ -n "$HOST_IP" ] || HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
-	echo "Open http://${HOST_IP:-<this machine's address>}:$PORT and enter your master passphrase."
+	ADDRESS="$SCHEME://${HOST_IP:-<this machine's address>}:$PORT"
+	echo "Open $ADDRESS and enter your master passphrase."
 	echo
 	echo "Anyone on your network can reach that sign-in page. Don't forward this"
 	echo "port from the internet; use a Cloudflare Tunnel for access from outside."
+fi
+if [ -n "$FINGERPRINT" ]; then
+	echo
+	echo "Your browser warns about that address until your device trusts Cotta's"
+	echo "certificate; the connection is encrypted either way. To stop the warning,"
+	echo "download $ADDRESS/cotta-ca.crt and trust it (README.md says how)."
+	echo "First compare its SHA-256 fingerprint with this one:"
+	echo "$FINGERPRINT"
+elif [ "$SCHEME" = https ] && [ -n "$(setting COTTA_TLS_CERT)" ]; then
+	echo
+	echo "Cotta uses your own certificate. Open it by a name that certificate is for."
 fi
 echo
 echo "Your data lives in $(pwd)/data — back that folder up. To stop: docker compose down"
