@@ -69,8 +69,7 @@ CREATE TABLE IF NOT EXISTS hosts (
 	password_enc BLOB,
 	host_key     TEXT NOT NULL DEFAULT '',
 	last_used_at INTEGER,
-	created_at   INTEGER NOT NULL,
-	group_name   TEXT NOT NULL DEFAULT ''
+	created_at   INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS commands (
 	id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -78,6 +77,30 @@ CREATE TABLE IF NOT EXISTS commands (
 	data_enc BLOB NOT NULL
 );
 `
+
+// addedColumns are the columns tables have gained since they were first made.
+// schema leaves them out, so new and existing databases get them the same way.
+var addedColumns = []struct{ table, column, definition string }{
+	{"hosts", "group_name", "TEXT NOT NULL DEFAULT ''"},
+}
+
+// addColumns adds whichever of addedColumns the database doesn't have yet.
+func addColumns(db *sql.DB) error {
+	for _, c := range addedColumns {
+		// QueryRow lets go of the single connection before ALTER needs it.
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c.table, c.column).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE ` + c.table + ` ADD COLUMN ` + c.column + ` ` + c.definition); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func Open(path string) (*Store, error) {
 	dir := ""
@@ -97,8 +120,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	// Databases made before server groups lack the column.
-	if _, err := db.Exec(`ALTER TABLE hosts ADD COLUMN group_name TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+	if err := addColumns(db); err != nil {
 		db.Close()
 		return nil, err
 	}

@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"golang.org/x/crypto/ssh"
@@ -401,7 +403,25 @@ type hostInput struct {
 	KeyID    *int64 `json:"keyId"`
 	Password string `json:"password"` // empty on update = keep the stored one
 	HostKey  string `json:"hostKey"`  // key the user saw and chose to trust
-	Group    string `json:"group"`
+	// nil = not sent, as by a page from before groups: keep the stored one.
+	Group *string `json:"group"`
+}
+
+const maxGroupRunes = 60 // the page's group field has the same limit
+
+// cleanGroup tidies a group name the way the page does. It returns a
+// user-facing message when the name can't be used.
+func cleanGroup(name string) (string, string) {
+	name = strings.Join(strings.FieldsFunc(name, func(r rune) bool {
+		return unicode.IsSpace(r) || r == '\uFEFF' // the page counts U+FEFF as space too
+	}), " ")
+	switch {
+	case strings.ContainsFunc(name, unicode.IsControl):
+		return "", "A group name can't contain control characters."
+	case utf8.RuneCountInString(name) > maxGroupRunes:
+		return "", fmt.Sprintf("A group name can be at most %d characters.", maxGroupRunes)
+	}
+	return name, ""
 }
 
 // apply validates in and copies it onto h. It returns a user-facing message
@@ -428,7 +448,13 @@ func (a *API) apply(h *store.Host, in *hostInput) (string, error) {
 	}
 	hostChanged := h.Host != in.Host || h.Port != in.Port
 	h.Name, h.User, h.Host, h.Port = in.Name, in.User, in.Host, in.Port
-	h.Group = strings.TrimSpace(in.Group)
+	if in.Group != nil {
+		group, msg := cleanGroup(*in.Group)
+		if msg != "" {
+			return msg, nil
+		}
+		h.Group = group
+	}
 
 	switch in.AuthType {
 	case "key":

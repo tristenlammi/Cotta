@@ -115,6 +115,9 @@ h2 { font-size: 18px; font-weight: 800; }
 .servers-title { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; margin-right: auto; }
 .servers-title .total { font-size: 14px; font-weight: 700; color: var(--muted); }
 .servers.pinned { min-height: 100vh; min-height: 100dvh; align-content: start; }
+/* The head reaches 10px above the section: scrolling to the section must leave
+   room for that, or the stuck head covers the top of the line under it. */
+.servers { scroll-margin-top: 10px; }
 .find { flex: 0 1 360px; min-width: 0; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 6px 0 14px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--muted); }
 .find:focus-within { border-color: var(--primary); box-shadow: 0 0 0 3px var(--tint); }
 .find.active { border-color: var(--primary); }
