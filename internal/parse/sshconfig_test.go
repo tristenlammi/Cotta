@@ -299,3 +299,39 @@ func TestConfigHostile(t *testing.T) {
 		t.Errorf("%d warnings", len(warnings))
 	}
 }
+
+// A jump host that many servers share counts once against the limit.
+func TestConfigSharedJumpCountsOnce(t *testing.T) {
+	servers := func(n int, jump func(i int) string) string {
+		var b strings.Builder
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&b, "Host h%d\n ProxyJump %s\n", i, jump(i))
+		}
+		return b.String()
+	}
+	shared := func(int) string { return "a.example.com,b.example.com" }
+	got, _ := readConfig(t, servers(250, shared))
+	if len(got) != 252 {
+		t.Fatalf("%d entries, want 252", len(got))
+	}
+	if s := show(got["h249"]); s != "@h249:22>b.example.com" {
+		t.Errorf("h249: %s", s)
+	}
+	if s := show(got["b.example.com"]); s != "@b.example.com:22>a.example.com" {
+		t.Errorf("b: %s", s)
+	}
+
+	own := func(i int) string { return fmt.Sprintf("j%d.example.com", i) }
+	if got, _ := readConfig(t, servers(250, own)); len(got) != MaxConfigServers {
+		t.Errorf("%d entries, want %d", len(got), MaxConfigServers)
+	}
+	for name, text := range map[string]string{
+		"own jump hosts":    servers(251, own),
+		"shared jump hosts": servers(499, shared),
+		"different routes":  servers(200, func(i int) string { return fmt.Sprintf("j%d.example.com,b.example.com", i) }),
+	} {
+		if _, err := ParseSSHConfig(text); err != errTooManyServers {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

@@ -52,7 +52,9 @@ function toast(msg) {
 
 function debounce(fn, ms) {
   let t;
-  return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+  const later = (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+  later.cancel = () => clearTimeout(t);
+  return later;
 }
 
 function timeAgo(iso) {
@@ -1053,6 +1055,7 @@ async function openImportDialog({ onImported }) {
   let servers = [], warnings = [], byName = new Map();
   let shownText = null;       // the text the list was made from
   const ticks = new Map();    // name → what the person chose; others keep the default
+  const wanted = new Set();   // ticked by hand while shown as already saved
   let previewSeq = 0, previewUser = '', busy = false; // previewUser: the one the list was made with
 
   const text = h('textarea', { class: 'input mono import-text', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', autocorrect: 'off', placeholder: 'Host web\n  HostName web.example.com\n  User deploy' });
@@ -1076,6 +1079,7 @@ async function openImportDialog({ onImported }) {
   const note = h('p', { class: 'import-note', role: 'status' });
   const list = h('ul', { class: 'import-list', 'aria-label': 'Servers found' });
   const pickAll = (on) => {
+    wanted.clear();
     for (const s of servers) ticks.set(s.name, on && !s.problem && s.savedId == null);
     if (on) for (const s of servers) if (ticked(s)) bring(s);
     note.textContent = '';
@@ -1097,6 +1101,7 @@ async function openImportDialog({ onImported }) {
   }
   function toggle(s, on) {
     ticks.set(s.name, on);
+    if (on && s.savedId != null) wanted.add(s.name); else wanted.delete(s.name);
     note.textContent = '';
     if (on) {
       const added = bring(s);
@@ -1134,8 +1139,16 @@ async function openImportDialog({ onImported }) {
     if (at != null) [...list.querySelectorAll('input')].find((el) => el.dataset.name === at)?.focus({ preventScroll: true });
     const n = servers.filter(ticked).length;
     count.textContent = `${n} of ${servers.length} ticked`;
-    addBtn.textContent = n === 1 ? 'Add 1 server' : n ? `Add ${n} servers` : 'Add servers';
+    addBtn.textContent = busy ? 'Adding…' : n === 1 ? 'Add 1 server' : n ? `Add ${n} servers` : 'Add servers';
     addBtn.disabled = busy || !n;
+  }
+
+  // While adding, nothing may change what is being added.
+  function setBusy(on) {
+    busy = on;
+    second.inert = on;
+    backBtn.disabled = on;
+    paintList();
   }
 
   function paint() {
@@ -1155,9 +1168,12 @@ async function openImportDialog({ onImported }) {
       if (seq !== previewSeq) return false;
       shownText = sent;
       previewUser = as;
+      const was = byName;
       servers = r.servers;
       warnings = r.warnings;
       byName = new Map(servers.map((s) => [s.name, s]));
+      // A tick from before a server was known to be saved doesn't carry over.
+      for (const s of servers) if (s.savedId != null && was.get(s.name)?.savedId == null && !wanted.has(s.name)) ticks.delete(s.name);
       for (const s of servers) if (ticked(s)) bring(s);
       return true;
     } catch (e) {
@@ -1170,10 +1186,11 @@ async function openImportDialog({ onImported }) {
   function refresh() { paintList(); later(); }
 
   async function find() {
+    later.cancel();
     err.textContent = '';
     if (!text.value.trim()) { err.textContent = 'Paste your config, or choose the file.'; text.focus(); return; }
     if (new Blob([text.value]).size > MAX_CONFIG_BYTES) { err.textContent = 'That is too big for an SSH config.'; return; }
-    if (text.value !== shownText) ticks.clear();
+    if (text.value !== shownText) { ticks.clear(); wanted.clear(); }
     await withBusy(findBtn, 'Reading…', async () => {
       if (!await preview() || !dlg.open) return;
       if (!servers.length) {
@@ -1199,18 +1216,34 @@ async function openImportDialog({ onImported }) {
 
   async function add() {
     err.textContent = '';
+    // The list is brought up to date here if need be; nothing else may do it.
+    later.cancel();
+    previewSeq++;
+    const from = document.activeElement;
+    setBusy(true);
+    const focus = await send();
+    if (!dlg.open) return;
+    setBusy(false);
+    (focus || (from.isConnected ? from : addBtn)).focus();
+  }
+
+  // send adds what is ticked. If it can't, it says why and may resolve with the
+  // field to put that right in.
+  async function send() {
     const fallback = user.value.trim();
     // What is already saved has to be as of the name just typed.
     if (fallback !== previewUser) {
-      if (!await preview()) return;
+      if (!await preview() || !dlg.open) return;
       paint();
     }
     const chosen = servers.filter(ticked);
-    if (!chosen.length) return;
+    if (!chosen.length) {
+      err.textContent = 'Nothing left to add: what was ticked is already saved.';
+      return;
+    }
     if (!fallback && chosen.some((s) => !s.user)) {
       err.textContent = 'Enter the user name for servers that don\'t name one.';
-      user.focus();
-      return;
+      return user;
     }
     const inList = new Set(chosen.map((s) => s.name));
     const body = {
@@ -1223,16 +1256,12 @@ async function openImportDialog({ onImported }) {
       keyId: rKey.checked ? Number(keySel.value) : null,
       group: group.chosen(),
     };
-    busy = true;
-    addBtn.disabled = true;
     try {
       const r = await api('POST', '/api/import', body);
       dlg.close();
       await onImported(r.servers);
     } catch (e) {
-      busy = false;
       err.textContent = e.message;
-      paintList();
     }
   }
 

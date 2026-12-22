@@ -95,3 +95,105 @@ test('import from an SSH config, then connect through the imported jump host', a
   await page.getByLabel('Terminal input').focus();
   await typeLine(page, 'hello-through-the-import');
 });
+
+const NO_USER = [
+  'Host app',
+  '  HostName app.example.com',
+  '  ProxyJump bastion',
+  'Host bastion',
+  '  HostName gate.example.com',
+].join('\n');
+
+async function openList(page, config) {
+  await page.getByRole('button', { name: 'Import from SSH config' }).first().click();
+  const dlg = page.getByRole('dialog', { name: 'Import from SSH config' });
+  await dlg.getByLabel('Paste your config').fill(config);
+  await dlg.getByRole('button', { name: 'Find servers' }).click();
+  await expect(dlg.getByRole('list', { name: 'Servers found' })).toBeVisible();
+  return dlg;
+}
+
+async function importAsDemo(page, config, count) {
+  const dlg = await openList(page, config);
+  await dlg.getByLabel(/User name for servers/).fill('demo');
+  await dlg.getByRole('button', { name: `Add ${count} servers` }).click();
+  await expect(dlg).toBeHidden();
+}
+
+test('import: servers found to be saved already are not added again', async ({ page, harness }) => {
+  const cotta = await harness.startCotta();
+  await cotta.setupVault(PASSPHRASE);
+  await unlockInUI(page, cotta.url);
+  await importAsDemo(page, NO_USER, 2);
+
+  const dlg = await openList(page, `${NO_USER}\nHost extra\n  HostName extra.example.com\n  ProxyJump bastion`);
+  const box = (name) => dlg.getByRole('checkbox', { name, exact: true });
+  // Ticks made before anything is known to be saved, by hand and by the button.
+  await box('app').uncheck();
+  await box('app').check();
+  await dlg.getByRole('button', { name: 'Select all' }).click();
+  await dlg.getByLabel(/User name for servers/).fill('demo');
+  await expect(dlg.getByText('Already saved', { exact: true })).toHaveCount(2);
+  await expect(box('app')).not.toBeChecked();
+  await expect(box('bastion')).not.toBeChecked();
+  await expect(box('extra')).toBeChecked();
+
+  // Ticked on purpose once it says so, a saved server stays ticked.
+  await box('app').check();
+  await dlg.getByLabel(/User name for servers/).fill('other');
+  await expect(dlg.getByText('Already saved', { exact: true })).toHaveCount(0);
+  await dlg.getByLabel(/User name for servers/).fill('demo');
+  await expect(dlg.getByText('Already saved', { exact: true })).toHaveCount(2);
+  await expect(box('app')).toBeChecked();
+  await box('app').uncheck();
+
+  await dlg.getByRole('button', { name: 'Add 1 server' }).click();
+  await expect(dlg).toBeHidden();
+  await expect(serverCard(page, 'extra')).toContainText('via bastion');
+  await expect(serverCard(page, 'app')).toHaveCount(1);
+  await expect(serverCard(page, 'bastion')).toHaveCount(1);
+});
+
+test('import: Add pressed while the list is still being brought up to date', async ({ page, harness }) => {
+  const cotta = await harness.startCotta();
+  await cotta.setupVault(PASSPHRASE);
+  await unlockInUI(page, cotta.url);
+
+  let slow = 0, refuse = false, imports = 0;
+  await page.route('**/api/import/preview', async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, slow));
+    if (refuse) return route.fulfill({ status: 422, json: { error: 'No list this time.', code: 'unparseable' } });
+    return route.continue();
+  });
+  page.on('request', (r) => { if (r.url().endsWith('/api/import')) imports++; });
+
+  const dlg = await openList(page, NO_USER);
+  const user = dlg.getByLabel(/User name for servers/);
+  slow = 1000;
+  refuse = true;
+  await user.fill('demo');
+  await user.press('Enter');
+  await expect(dlg.getByRole('alert')).toHaveText('No list this time.');
+  await expect(dlg.getByRole('button', { name: 'Add 2 servers' })).toBeEnabled();
+  expect(imports).toBe(0);
+
+  refuse = false;
+  await user.fill('demo2');
+  await user.press('Enter');
+  await expect(dlg.getByRole('button', { name: 'Adding…' })).toBeDisabled();
+  await expect(dlg.getByRole('button', { name: 'Back' })).toBeDisabled();
+  await page.keyboard.press('Enter');
+  await expect(dlg).toBeHidden();
+  await expect(serverCard(page, 'app')).toContainText('demo2@app.example.com');
+  expect(imports).toBe(1);
+
+  // By the time the answer is in, everything ticked turns out to be saved.
+  slow = 0;
+  await openList(page, NO_USER);
+  slow = 1000;
+  await user.fill('demo2');
+  await user.press('Enter');
+  await expect(dlg.getByRole('alert')).toContainText('Nothing left to add');
+  await expect(dlg.getByRole('checkbox', { name: 'app', exact: true })).not.toBeChecked();
+  expect(imports).toBe(1);
+});

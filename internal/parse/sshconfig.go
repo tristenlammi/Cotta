@@ -84,6 +84,7 @@ func ParseSSHConfig(text string) (*Config, error) {
 		isAlias: map[string]bool{},
 		known:   map[string]options{},
 		nodes:   map[nodeKey]*node{},
+		byList:  map[listedKey]*node{},
 	}
 	if err := r.read(text); err != nil {
 		return nil, err
@@ -113,7 +114,7 @@ type resolver struct {
 	isAlias       map[string]bool
 	known         map[string]options
 	nodes         map[nodeKey]*node
-	count         int
+	byList        map[listedKey]*node
 	err           error
 	warnings      []string
 	extraWarnings int
@@ -389,6 +390,11 @@ type nodeKey struct {
 	port       int
 }
 
+type listedKey struct {
+	nodeKey
+	via string // sig of the server before it
+}
+
 // node is one server as it has to be saved.
 type node struct {
 	alias    string // "" when the config has no entry of its own for it
@@ -491,15 +497,38 @@ func (r *resolver) node(name, user string, port int) *node {
 	}
 	n := r.build(name, user, port)
 	r.nodes[key] = n
-	if r.count++; r.count > MaxConfigServers {
-		r.err = errTooManyServers
-	}
+	r.bound()
 	if n.problem == "" && r.err == nil {
 		n.busy = true
 		r.route(n, r.options(name))
 		n.busy = false
 	}
 	return n
+}
+
+// listed is the server for a name reached the way a jump list says, through
+// prev. Every list that names the same one the same way shares it.
+func (r *resolver) listed(name, user string, port int, prev *node) *node {
+	key := listedKey{nodeKey{name, user, port}, prev.sig}
+	if n := r.byList[key]; n != nil {
+		return n
+	}
+	n := r.build(name, user, port)
+	r.byList[key] = n
+	r.bound()
+	if n.problem == "" {
+		n.via, n.depth = prev, prev.depth+1
+		n.sign()
+	}
+	return n
+}
+
+// bound stops the reading of a file that goes on naming new servers. The limit
+// on what is listed is checked on the finished list, which can be shorter.
+func (r *resolver) bound() {
+	if len(r.nodes)+len(r.byList) > 4*MaxConfigServers {
+		r.err = errTooManyServers
+	}
 }
 
 type hop struct {
@@ -569,14 +598,7 @@ func (r *resolver) route(n *node, o options) {
 			}
 		default:
 			// The list says how to get there, whatever its own settings say.
-			next = r.build(h.name, user, port)
-			if r.count++; r.count > MaxConfigServers {
-				r.err = errTooManyServers
-			}
-			if next.problem == "" {
-				next.via, next.depth = prev, prev.depth+1
-				next.sign()
-			}
+			next = r.listed(h.name, user, port, prev)
 		}
 		if r.err != nil {
 			return
