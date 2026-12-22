@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path"
 	"strings"
 	"sync"
 
@@ -31,6 +33,7 @@ type Server struct {
 	// NoSFTP makes the server refuse file access, like much network gear.
 	NoSFTP bool
 
+	sftp  *sftpWrapper  // wraps InMemHandler with chmod tracking and test hooks
 	files sftp.Handlers // in-memory filesystem shared by all connections
 }
 
@@ -39,6 +42,58 @@ func (s *Server) Authorize(authorizedKey string) {
 	s.mu.Lock()
 	s.AuthorizedKey = authorizedKey
 	s.mu.Unlock()
+}
+
+// SetNoPosixRename makes SFTP PosixRename fail with ErrSSHFxOpUnsupported
+// when disabled is true, simulating servers without posix-rename@openssh.com.
+func (s *Server) SetNoPosixRename(disabled bool) {
+	s.sftp.mu.Lock()
+	s.sftp.noPosixRename = disabled
+	s.sftp.mu.Unlock()
+}
+
+// SetFailChmod makes SFTP Setstat permission changes fail with ErrSSHFxPermissionDenied.
+func (s *Server) SetFailChmod(fail bool) {
+	s.sftp.mu.Lock()
+	s.sftp.failChmod = fail
+	s.sftp.mu.Unlock()
+}
+
+// SetRenameHook installs an optional callback run before each plain SFTP Rename
+// (not PosixRename). A non-nil return value fails that rename.
+func (s *Server) SetRenameHook(fn func(oldpath, newpath string) error) {
+	s.sftp.mu.Lock()
+	s.sftp.renameHook = fn
+	s.sftp.mu.Unlock()
+}
+
+// SetRemoveHook installs an optional callback run before each SFTP Remove.
+// A non-nil return value fails that remove.
+func (s *Server) SetRemoveHook(fn func(path string) error) {
+	s.sftp.mu.Lock()
+	s.sftp.removeHook = fn
+	s.sftp.mu.Unlock()
+}
+
+// SetMode records custom permission bits for path in the in-memory filesystem.
+func (s *Server) SetMode(p string, mode os.FileMode) {
+	s.sftp.mu.Lock()
+	s.sftp.modes[path.Clean(p)] = mode & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+	s.sftp.mu.Unlock()
+}
+
+// Mode returns the recorded permission bits for path, if any were set via
+// SetMode or SFTP Chmod.
+func (s *Server) Mode(p string) (os.FileMode, bool) {
+	return s.sftp.modeOf(path.Clean(p))
+}
+
+// Symlink creates a symbolic link at linkpath pointing to target in the
+// in-memory filesystem.
+func (s *Server) Symlink(target, linkpath string) error {
+	r := sftp.NewRequest("Symlink", target)
+	r.Target = linkpath
+	return s.sftp.Filecmd(r)
 }
 
 // Start listens on addr ("127.0.0.1:0" for a random port).
@@ -55,7 +110,8 @@ func Start(addr, user, password string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{Addr: ln.Addr().String(), User: user, Password: password, HostKey: signer, ln: ln, files: sftp.InMemHandler()}
+	wrap := newSFTPWrapper(sftp.InMemHandler())
+	s := &Server{Addr: ln.Addr().String(), User: user, Password: password, HostKey: signer, ln: ln, sftp: wrap, files: wrap.handlers()}
 	go s.serve()
 	return s, nil
 }
@@ -235,3 +291,217 @@ func (s *Server) run(ch ssh.Channel, cmd string) bool {
 	}
 	return true
 }
+
+// sftpWrapper wraps pkg/sftp's InMemHandler so tests can track chmod
+// permissions (which InMemHandler ignores) and inject rename/remove/chmod
+// failures. With no hooks set, default behaviour is unchanged.
+type sftpWrapper struct {
+	base sftp.Handlers
+
+	mu            sync.Mutex
+	noPosixRename bool
+	failChmod     bool
+	renameHook    func(oldpath, newpath string) error
+	removeHook    func(path string) error
+	modes         map[string]os.FileMode
+}
+
+func newSFTPWrapper(base sftp.Handlers) *sftpWrapper {
+	return &sftpWrapper{base: base, modes: make(map[string]os.FileMode)}
+}
+
+func (w *sftpWrapper) handlers() sftp.Handlers {
+	return sftp.Handlers{
+		FileGet:  w.base.FileGet,
+		FilePut:  w.base.FilePut,
+		FileCmd:  w,
+		FileList: w,
+	}
+}
+
+func (w *sftpWrapper) modeOf(p string) (os.FileMode, bool) {
+	w.mu.Lock()
+	m, ok := w.modes[p]
+	w.mu.Unlock()
+	return m, ok
+}
+
+func (w *sftpWrapper) moveMode(oldpath, newpath string) {
+	oldp, newp := path.Clean(oldpath), path.Clean(newpath)
+	w.mu.Lock()
+	if m, ok := w.modes[oldp]; ok {
+		w.modes[newp] = m
+		delete(w.modes, oldp)
+	} else {
+		delete(w.modes, newp)
+	}
+	w.mu.Unlock()
+}
+
+func (w *sftpWrapper) Filecmd(r *sftp.Request) error {
+	switch r.Method {
+	case "Setstat":
+		if r.AttrFlags().Permissions {
+			w.mu.Lock()
+			fail := w.failChmod
+			w.mu.Unlock()
+			if fail {
+				return sftp.ErrSSHFxPermissionDenied
+			}
+		}
+		if err := w.base.FileCmd.Filecmd(r); err != nil {
+			return err
+		}
+		if r.AttrFlags().Permissions {
+			m := r.Attributes().FileMode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+			w.mu.Lock()
+			w.modes[path.Clean(r.Filepath)] = m
+			w.mu.Unlock()
+		}
+		return nil
+
+	case "Rename":
+		w.mu.Lock()
+		hook := w.renameHook
+		w.mu.Unlock()
+		if hook != nil {
+			if err := hook(r.Filepath, r.Target); err != nil {
+				return err
+			}
+		}
+		if err := w.base.FileCmd.Filecmd(r); err != nil {
+			return err
+		}
+		w.moveMode(r.Filepath, r.Target)
+		return nil
+
+	case "Remove":
+		w.mu.Lock()
+		hook := w.removeHook
+		w.mu.Unlock()
+		if hook != nil {
+			if err := hook(r.Filepath); err != nil {
+				return err
+			}
+		}
+		if err := w.base.FileCmd.Filecmd(r); err != nil {
+			return err
+		}
+		w.mu.Lock()
+		delete(w.modes, path.Clean(r.Filepath))
+		w.mu.Unlock()
+		return nil
+
+	case "Rmdir":
+		if err := w.base.FileCmd.Filecmd(r); err != nil {
+			return err
+		}
+		w.mu.Lock()
+		delete(w.modes, path.Clean(r.Filepath))
+		w.mu.Unlock()
+		return nil
+	}
+	return w.base.FileCmd.Filecmd(r)
+}
+
+func (w *sftpWrapper) PosixRename(r *sftp.Request) error {
+	w.mu.Lock()
+	disabled := w.noPosixRename
+	w.mu.Unlock()
+	if disabled {
+		return sftp.ErrSSHFxOpUnsupported
+	}
+	pr, ok := w.base.FileCmd.(sftp.PosixRenameFileCmder)
+	if !ok {
+		return sftp.ErrSSHFxOpUnsupported
+	}
+	if err := pr.PosixRename(r); err != nil {
+		return err
+	}
+	w.moveMode(r.Filepath, r.Target)
+	return nil
+}
+
+func (w *sftpWrapper) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+	la, err := w.base.FileList.Filelist(r)
+	if err != nil {
+		return nil, err
+	}
+	return &modeLister{base: la, w: w, dir: r.Filepath, method: r.Method}, nil
+}
+
+func (w *sftpWrapper) Lstat(r *sftp.Request) (sftp.ListerAt, error) {
+	ll, ok := w.base.FileList.(sftp.LstatFileLister)
+	if !ok {
+		return w.Filelist(r)
+	}
+	la, err := ll.Lstat(r)
+	if err != nil {
+		return nil, err
+	}
+	return &modeLister{base: la, w: w, dir: r.Filepath, method: "Lstat"}, nil
+}
+
+func (w *sftpWrapper) Readlink(pathname string) (string, error) {
+	rl, ok := w.base.FileList.(sftp.ReadlinkFileLister)
+	if !ok {
+		return "", sftp.ErrSSHFxOpUnsupported
+	}
+	return rl.Readlink(pathname)
+}
+
+// resolve follows symlinks so Stat on a link reports the target's recorded mode.
+func (w *sftpWrapper) resolve(p string) string {
+	rl, ok := w.base.FileList.(sftp.ReadlinkFileLister)
+	if !ok {
+		return p
+	}
+	for range 5 {
+		target, err := rl.Readlink(p)
+		if err != nil {
+			return p
+		}
+		if !path.IsAbs(target) {
+			target = path.Join(path.Dir(p), target)
+		}
+		p = path.Clean(target)
+	}
+	return p
+}
+
+type modeLister struct {
+	base   sftp.ListerAt
+	w      *sftpWrapper
+	dir    string
+	method string
+}
+
+func (l *modeLister) ListAt(ls []os.FileInfo, offset int64) (int, error) {
+	n, err := l.base.ListAt(ls, offset)
+	for i := range n {
+		fi := ls[i]
+		if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+			continue
+		}
+		var p string
+		if l.method == "List" {
+			p = path.Join(l.dir, fi.Name())
+		} else {
+			p = path.Clean(l.dir)
+			if l.method == "Stat" {
+				p = l.w.resolve(p)
+			}
+		}
+		if m, ok := l.w.modeOf(p); ok {
+			ls[i] = modeFileInfo{FileInfo: fi, mode: (fi.Mode() & os.ModeType) | m}
+		}
+	}
+	return n, err
+}
+
+type modeFileInfo struct {
+	os.FileInfo
+	mode os.FileMode
+}
+
+func (m modeFileInfo) Mode() os.FileMode { return m.mode }
