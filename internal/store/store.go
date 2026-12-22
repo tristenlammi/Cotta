@@ -36,6 +36,7 @@ type Host struct {
 	LastUsedAt  *time.Time
 	CreatedAt   time.Time
 	Group       string // "" = in no group
+	JumpHostID  *int64 // server to connect through; nil = connect directly
 }
 
 type Key struct {
@@ -82,6 +83,8 @@ CREATE TABLE IF NOT EXISTS commands (
 // schema leaves them out, so new and existing databases get them the same way.
 var addedColumns = []struct{ table, column, definition string }{
 	{"hosts", "group_name", "TEXT NOT NULL DEFAULT ''"},
+	// Without an ON DELETE action, a server others go through can't be deleted.
+	{"hosts", "jump_host_id", "INTEGER REFERENCES hosts(id)"},
 }
 
 // addColumns adds whichever of addedColumns the database doesn't have yet.
@@ -248,15 +251,15 @@ func (s *Store) SetSetting(key string, value []byte) error {
 
 // ---- hosts ----
 
-const hostCols = `id, name, user, host, port, auth_type, key_id, password_enc, host_key, last_used_at, created_at, group_name`
+const hostCols = `id, name, user, host, port, auth_type, key_id, password_enc, host_key, last_used_at, created_at, group_name, jump_host_id`
 
 type scanner interface{ Scan(dest ...any) error }
 
 func scanHost(r scanner) (*Host, error) {
 	var h Host
-	var keyID, lastUsed sql.NullInt64
+	var keyID, lastUsed, jumpHostID sql.NullInt64
 	var created int64
-	if err := r.Scan(&h.ID, &h.Name, &h.User, &h.Host, &h.Port, &h.AuthType, &keyID, &h.PasswordEnc, &h.HostKey, &lastUsed, &created, &h.Group); err != nil {
+	if err := r.Scan(&h.ID, &h.Name, &h.User, &h.Host, &h.Port, &h.AuthType, &keyID, &h.PasswordEnc, &h.HostKey, &lastUsed, &created, &h.Group, &jumpHostID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -268,6 +271,9 @@ func scanHost(r scanner) (*Host, error) {
 	if lastUsed.Valid {
 		t := time.Unix(lastUsed.Int64, 0)
 		h.LastUsedAt = &t
+	}
+	if jumpHostID.Valid {
+		h.JumpHostID = &jumpHostID.Int64
 	}
 	h.CreatedAt = time.Unix(created, 0)
 	return &h, nil
@@ -296,9 +302,9 @@ func (s *Store) GetHost(id int64) (*Host, error) {
 
 func (s *Store) CreateHost(h *Host) error {
 	h.CreatedAt = time.Now()
-	res, err := s.db.Exec(`INSERT INTO hosts(name, user, host, port, auth_type, key_id, password_enc, host_key, created_at, group_name)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		h.Name, h.User, h.Host, h.Port, h.AuthType, h.KeyID, h.PasswordEnc, h.HostKey, h.CreatedAt.Unix(), h.Group)
+	res, err := s.db.Exec(`INSERT INTO hosts(name, user, host, port, auth_type, key_id, password_enc, host_key, created_at, group_name, jump_host_id)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		h.Name, h.User, h.Host, h.Port, h.AuthType, h.KeyID, h.PasswordEnc, h.HostKey, h.CreatedAt.Unix(), h.Group, h.JumpHostID)
 	if err != nil {
 		return err
 	}
@@ -308,8 +314,8 @@ func (s *Store) CreateHost(h *Host) error {
 
 // UpdateHost rewrites the editable fields, including the pinned host key.
 func (s *Store) UpdateHost(h *Host) error {
-	_, err := s.db.Exec(`UPDATE hosts SET name = ?, user = ?, host = ?, port = ?, auth_type = ?, key_id = ?, password_enc = ?, host_key = ?, group_name = ? WHERE id = ?`,
-		h.Name, h.User, h.Host, h.Port, h.AuthType, h.KeyID, h.PasswordEnc, h.HostKey, h.Group, h.ID)
+	_, err := s.db.Exec(`UPDATE hosts SET name = ?, user = ?, host = ?, port = ?, auth_type = ?, key_id = ?, password_enc = ?, host_key = ?, group_name = ?, jump_host_id = ? WHERE id = ?`,
+		h.Name, h.User, h.Host, h.Port, h.AuthType, h.KeyID, h.PasswordEnc, h.HostKey, h.Group, h.JumpHostID, h.ID)
 	return err
 }
 
@@ -323,6 +329,7 @@ func (s *Store) TouchHost(id int64) error {
 	return err
 }
 
+// DeleteHost fails while other servers connect through this one.
 func (s *Store) DeleteHost(id int64) error {
 	_, err := s.db.Exec(`DELETE FROM hosts WHERE id = ?`, id)
 	return err

@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,6 +43,10 @@ type Params struct {
 	Key       ssh.AuthMethod // from KeyAuth, or nil
 	Password  string         // "" = none known
 	PinnedKey string         // authorized_keys format; "" = nothing trusted yet
+	// Via, if set, is the server to connect through; Addr is then as seen from
+	// there. Dial takes it over: it is closed when Dial fails, and later
+	// together with the client that Dial returned.
+	Via *ssh.Client
 
 	Ask         Asker         // puts the server's own questions to a person; nil = nobody to ask
 	AnswerLimit time.Duration // how long that person has; 0 = the default
@@ -55,7 +60,12 @@ type Params struct {
 // Dial connects and authenticates, enforcing the pinned host key. Nothing is
 // asked or answered before that key has been checked. When ctx ends, so does
 // the attempt.
-func Dial(ctx context.Context, p Params) (*ssh.Client, error) {
+func Dial(ctx context.Context, p Params) (client *ssh.Client, err error) {
+	defer func() {
+		if err != nil && p.Via != nil {
+			p.Via.Close()
+		}
+	}()
 	var pinned ssh.PublicKey
 	if p.PinnedKey != "" {
 		k, _, _, _, err := ssh.ParseAuthorizedKey([]byte(p.PinnedKey))
@@ -77,24 +87,16 @@ func Dial(ctx context.Context, p Params) (*ssh.Client, error) {
 		},
 	}
 	if pinned != nil {
-		// Ask for the pinned key's type so a server holding several host
-		// keys offers the one we know.
-		cfg.HostKeyAlgorithms = algorithmsFor(pinned.Type())
+		// Prefer the pinned key's type so a server holding several host keys
+		// offers the one we know. One that no longer has a key of that type
+		// offers another, which is then refused as changed.
+		cfg.HostKeyAlgorithms = slices.Concat(algorithmsFor(pinned.Type()), ssh.SupportedAlgorithms().HostKeys, []string{ssh.KeyAlgoRSA})
 	}
-	client, err := dial(ctx, p, cfg)
-	if err == nil {
-		return client, nil
-	}
+	client, err = dial(ctx, p, cfg)
 	if hkErr != nil {
 		return nil, hkErr
 	}
-	if pinned != nil && strings.Contains(err.Error(), "no common algorithm") {
-		// The server no longer has a key of the pinned type at all.
-		if offered, _, perr := Probe(ctx, p.Addr); perr == nil {
-			return nil, describe(offered, pinned)
-		}
-	}
-	return nil, err
+	return client, err
 }
 
 // Probe fetches a host's public key without authenticating, and measures how
@@ -130,8 +132,7 @@ func Probe(ctx context.Context, addr string) (ssh.PublicKey, time.Duration, erro
 }
 
 func dial(ctx context.Context, p Params, cfg *ssh.ClientConfig) (*ssh.Client, error) {
-	d := net.Dialer{Timeout: dialTimeout}
-	raw, err := d.DialContext(ctx, "tcp", p.Addr)
+	raw, err := connect(ctx, p)
 	if err != nil {
 		return nil, err
 	}

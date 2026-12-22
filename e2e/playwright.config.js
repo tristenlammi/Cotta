@@ -25,7 +25,7 @@ export default defineConfig({
     {
       name: 'phone',
       use: { ...devices['Pixel 7'] },
-      testMatch: /(unlock|terminal|idle-touch)\.spec\.js/,
+      testMatch: /(unlock|terminal|jump|idle-touch)\.spec\.js/,
     },
   ],
 });

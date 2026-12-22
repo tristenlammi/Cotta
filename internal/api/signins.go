@@ -43,6 +43,7 @@ var (
 // signinServer says which server a question comes from. One attempt may
 // involve several.
 type signinServer struct {
+	ID   int64  `json:"id"`
 	Name string `json:"name"`
 	Addr string `json:"addr"`
 }
@@ -70,7 +71,6 @@ type signin struct {
 	id         string
 	owner      *auth.Session
 	host       *store.Host
-	addr       string // user@host:port
 	cols, rows int
 	cancel     context.CancelCauseFunc
 
@@ -82,7 +82,7 @@ type signin struct {
 	since   time.Time     // when step was set
 	seen    bool          // step has been sent to the browser
 	reply   chan []string // set while step has questions nobody answered yet
-	asked   bool          // a question was put to the person
+	asked   int64         // id of the last server whose question was put to the person
 	done    bool
 	client  *ssh.Client
 	err     error
@@ -252,7 +252,7 @@ func (g *signins) asker(s *signin, server signinServer) sshx.Asker {
 		var reply chan []string
 		if len(step.Questions) > 0 {
 			reply = make(chan []string, 1)
-			s.reply, s.asked = reply, true
+			s.reply, s.asked = reply, server.ID
 		}
 		s.announce()
 		s.mu.Unlock()
@@ -430,6 +430,9 @@ func (a *API) replySignin(w http.ResponseWriter, r *http.Request, s *signin, ste
 		client, err = nil, errSigninLocked
 	}
 	h := s.host
+	at := &hopError{host: h, err: err} // where it failed: here, or on the way
+	errors.As(err, &at)
+	fail := func(w http.ResponseWriter, status int, code, msg string) { failAt(w, at.host, status, code, msg) }
 	var hk *sshx.HostKeyError
 	switch {
 	case errors.As(err, &hk):
@@ -441,13 +444,14 @@ func (a *API) replySignin(w http.ResponseWriter, r *http.Request, s *signin, ste
 			"code": code, "error": hk.Error(),
 			"fingerprint": hk.Fingerprint, "keyType": hk.KeyType,
 			"pinnedFingerprint": hk.PinnedFingerprint, "hostKey": hk.Offered,
+			"server": serverOf(at.host), "via": at.viaName(),
 		})
 		return
-	case sshx.IsAuthFailure(err) && s.wasAsked():
+	case sshx.IsAuthFailure(err) && s.wasAskedBy(at.host):
 		fail(w, http.StatusUnprocessableEntity, "signin_failed", "The server didn't accept that sign-in. Check your answers and connect again.")
 		return
 	case sshx.IsAuthFailure(err):
-		msg := "The server didn't accept that " + map[string]string{"key": "key", "password": "password", "ask": "password"}[h.AuthType] + "."
+		msg := "The server didn't accept that " + map[string]string{"key": "key", "password": "password", "ask": "password"}[at.host.AuthType] + "."
 		fail(w, http.StatusUnprocessableEntity, "auth_failed", msg)
 		return
 	case errors.Is(err, errSigninLocked):
@@ -465,6 +469,9 @@ func (a *API) replySignin(w http.ResponseWriter, r *http.Request, s *signin, ste
 	case errors.Is(err, sshx.ErrStalled):
 		fail(w, http.StatusBadGateway, "signin_timeout", "Time ran out while waiting for the server to finish the sign-in. Connect again.")
 		return
+	case errors.Is(err, sshx.ErrHungUp) && at.via != nil: // either of them may have closed it
+		fail(w, http.StatusBadGateway, "signin_hung_up", "The connection through "+at.via.Name+" was closed before sign-in was finished. Connect again.")
+		return
 	case errors.Is(err, sshx.ErrHungUp):
 		fail(w, http.StatusBadGateway, "signin_hung_up", "The server closed the connection before sign-in was finished. Connect again.")
 		return
@@ -472,11 +479,12 @@ func (a *API) replySignin(w http.ResponseWriter, r *http.Request, s *signin, ste
 		fail(w, http.StatusBadGateway, "signin_failed", "The server asked too many questions, so Cotta stopped.")
 		return
 	case err != nil:
-		fail(w, http.StatusBadGateway, "unreachable", friendlyNetError(err))
+		who, msg := at.blame()
+		failAt(w, who, http.StatusBadGateway, "unreachable", msg)
 		return
 	}
 
-	sess, err := a.Sessions.Start(client, h.ID, h.Name, s.addr, device(r), s.cols, s.rows)
+	sess, err := a.Sessions.Start(client, h.ID, h.Name, serverOf(h).Addr, device(r), s.cols, s.rows)
 	if errors.Is(err, session.ErrTooMany) {
 		fail(w, http.StatusConflict, "too_many", err.Error())
 		return
@@ -489,8 +497,8 @@ func (a *API) replySignin(w http.ResponseWriter, r *http.Request, s *signin, ste
 	writeJSON(w, http.StatusCreated, sess.Info())
 }
 
-func (s *signin) wasAsked() bool {
+func (s *signin) wasAskedBy(h *store.Host) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.asked
+	return s.asked == h.ID
 }

@@ -151,8 +151,9 @@ export const test = base.extend({
       return { url, setupCode, request, signIn, setupVault };
     }
 
-    async function startSSHD(port = 0) {
-      const { match, stop } = await launch(sshdBin, [`127.0.0.1:${port}`], cleanEnv(), /fake SSH server on 127\.0\.0\.1:(\d+)/);
+    // questions is what it asks at sign-in, such as 'code'; see cmd/devsshd.
+    async function startSSHD(port = 0, questions) {
+      const { match, stop } = await launch(sshdBin, [`127.0.0.1:${port}`, ...(questions ? [questions] : [])],cleanEnv(), /fake SSH server on 127\.0\.0\.1:(\d+)/);
       stops.push(stop);
       return { host: '127.0.0.1', port: Number(match[1]), user: 'demo', password: 'demo-password' };
     }
@@ -183,8 +184,9 @@ export async function unlockInUI(page, url, passphrase = PASSPHRASE) {
 
 // addServerInUI adds a password server through the dialog. With trust, the SSH
 // server must already be running: its fingerprint is accepted in the dialog,
-// which then connects. Without it the server is only saved.
-export async function addServerInUI(page, { name, host = '127.0.0.1', port, group, trust = false }) {
+// which then connects. Without it the server is only saved. via is the jump
+// host's option under "Connect through".
+export async function addServerInUI(page, { name, host = '127.0.0.1', port, group, via, trust = false }) {
   await page.getByRole('button', { name: 'Add server' }).click();
   const dlg = page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: 'Add a server' }) });
   await expect(dlg).toBeVisible();
@@ -196,6 +198,10 @@ export async function addServerInUI(page, { name, host = '127.0.0.1', port, grou
   await dlg.locator('input[type="password"]:visible').fill('demo-password');
   await dlg.getByLabel('Name', { exact: true }).fill(name);
   if (group) await dlg.getByLabel('Group', { exact: true }).fill(group);
+  if (via) {
+    await dlg.getByLabel('Connect through').selectOption(via);
+    await expect(dlg).toContainText("Cotta can't check this server from here");
+  }
 
   if (trust) {
     await expect(dlg).toContainText('First time seeing this server');

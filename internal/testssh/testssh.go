@@ -32,9 +32,10 @@ type Server struct {
 	// NoSFTP makes the server refuse file access, like much network gear.
 	NoSFTP bool
 
-	signIn    *SignIn // nil = password or key alone
+	resolve   func(addr string) (string, error) // see SetForward
+	signIn    *SignIn                           // nil = password or key alone
 	answers   []string
-	passwords int
+	passwords []string
 	conns     map[net.Conn]bool
 
 	sftp  *sftpWrapper  // wraps InMemHandler with chmod tracking and test hooks
@@ -161,7 +162,7 @@ func (s *Server) handle(conn net.Conn) {
 	cfg := &ssh.ServerConfig{
 		PasswordCallback: func(c ssh.ConnMetadata, pw []byte) (*ssh.Permissions, error) {
 			s.mu.Lock()
-			s.passwords++
+			s.passwords = append(s.passwords, string(pw))
 			s.mu.Unlock()
 			if c.User() == s.User && string(pw) == s.Password {
 				return nil, nil
@@ -199,6 +200,10 @@ func (s *Server) handle(conn net.Conn) {
 		}
 	}()
 	for nc := range chans {
+		if nc.ChannelType() == "direct-tcpip" {
+			go s.forward(nc)
+			continue
+		}
 		if nc.ChannelType() != "session" {
 			nc.Reject(ssh.UnknownChannelType, "sessions only")
 			continue

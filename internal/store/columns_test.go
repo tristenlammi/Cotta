@@ -62,9 +62,39 @@ func TestOldDatabaseGainsGroupColumn(t *testing.T) {
 			h.AuthType != "key" || h.KeyID == nil || *h.KeyID != 7 ||
 			!bytes.Equal(h.PasswordEnc, []byte{0x00, 0xff, 0x10}) || h.HostKey != "ssh-ed25519 BBBB" ||
 			h.LastUsedAt == nil || !h.LastUsedAt.Equal(time.Unix(1700000500, 0)) ||
-			!h.CreatedAt.Equal(time.Unix(1700000100, 0)) || h.Group != "" {
+			!h.CreatedAt.Equal(time.Unix(1700000100, 0)) || h.Group != "" || h.JumpHostID != nil {
 			t.Fatalf("start %d: server changed: %+v", start, h)
 		}
+	}
+}
+
+// The database itself keeps a server that others connect through.
+func TestJumpHostCannotBeDeleted(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "cotta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	jump := &Host{Name: "jump", User: "demo", Host: "10.0.0.5", Port: 22, AuthType: "ask"}
+	if err := st.CreateHost(jump); err != nil {
+		t.Fatal(err)
+	}
+	inner := &Host{Name: "inner", User: "demo", Host: "10.0.0.6", Port: 22, AuthType: "ask", JumpHostID: &jump.ID}
+	if err := st.CreateHost(inner); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteHost(jump.ID); err == nil {
+		t.Fatal("deleted")
+	}
+	if got, err := st.GetHost(inner.ID); err != nil || got.JumpHostID == nil || *got.JumpHostID != jump.ID {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	inner.JumpHostID = nil
+	if err := st.UpdateHost(inner); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteHost(jump.ID); err != nil {
+		t.Fatal(err)
 	}
 }
 

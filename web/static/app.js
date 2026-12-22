@@ -267,7 +267,7 @@ function askPassword(host, message) {
   setTimeout(() => input.focus());
   return modal({
     title: `Password for ${host.name}`,
-    body: [h('p', { class: 'muted' }, message), h('label', { class: 'field' }, h('span', {}, addrOf(host)), input)],
+    body: [h('p', { class: 'muted' }, message), h('label', { class: 'field' }, h('span', {}, host.addr), input)],
     actions: [{ label: 'Cancel', value: null }, { label: 'Connect', primary: true, value: () => input.value }],
   });
 }
@@ -280,6 +280,7 @@ function confirmHostKey(host, info) {
         h('div', { class: 'check warn' },
           h('strong', {}, 'This is not the server key you trusted.'),
           h('span', {}, 'Either the server was reinstalled, or something is impersonating it. If you did not expect this, do not connect.'),
+          info.via && h('span', {}, `Cotta reaches it through ${info.via}, where the same address can also belong to another machine.`),
           h('span', {}, 'Trusted before:'), h('span', { class: 'mono' }, info.pinnedFingerprint),
           h('span', {}, 'Offered now:'), h('span', { class: 'mono' }, `${info.keyType} ${info.fingerprint}`)),
       ],
@@ -424,26 +425,31 @@ function estimateSize() {
 
 // connect starts a session and opens it on the terminal, or on Files when
 // files is true.
-async function connect(host, password, files = false) {
+//
+// A server may be reached through others, and each of them can have a question
+// of its own: e.body.server says which one it is about. passwords holds the
+// typed ones by server id.
+async function connect(host, files = false, passwords = {}) {
   try {
-    let s = await api('POST', '/api/sessions', { hostId: host.id, password, ...estimateSize() });
+    let s = await api('POST', '/api/sessions', { hostId: host.id, passwords, ...estimateSize() });
     if (s.signin) s = await answerServer(s);
     if (!s) return; // cancelled
     createdHere.add(s.id);
     location.hash = '#/s/' + s.id + (files ? '/files' : '');
   } catch (e) {
-    if (e.code === 'password_required' || (e.code === 'auth_failed' && host.authType === 'ask')) {
-      const pw = await askPassword(host, e.message);
-      if (pw) return connect(host, pw, files);
+    const at = e.body?.server || host;
+    if (e.code === 'password_required' || (e.code === 'auth_failed' && passwords[at.id])) {
+      const pw = await askPassword(at, e.message);
+      if (pw) return connect(host, files, { ...passwords, [at.id]: pw });
     } else if (e.code === 'hostkey_unknown' || e.code === 'hostkey_changed') {
-      if (await confirmHostKey(host, e.body)) {
+      if (await confirmHostKey(at, e.body)) {
         try {
-          await api('POST', `/api/hosts/${host.id}/trust`, { hostKey: e.body.hostKey });
+          await api('POST', `/api/hosts/${at.id}/trust`, { hostKey: e.body.hostKey });
         } catch (e2) { toast(e2.message); return; }
-        return connect(host, password, files);
+        return connect(host, files, passwords);
       }
     } else if (e.status !== 401) {
-      toast(`${host.name}: ${e.message}`);
+      toast(`${at.name}: ${e.message}`);
     }
   }
 }
@@ -629,6 +635,7 @@ async function homeView() {
 
   function card(x, s, terms) {
     const nameId = `host-${x.id}-name`;
+    const via = x.jumpHostId && state.hosts.find((y) => y.id === x.jumpHostId)?.name;
     // data-focus finds the same control again after a repaint.
     const btn = (role, attrs, ...children) => h(attrs.href ? 'a' : 'button',
       { type: attrs.href ? null : 'button', 'data-focus': `host-${x.id}-${role}`, 'aria-describedby': nameId, ...attrs }, ...children);
@@ -637,7 +644,8 @@ async function homeView() {
         h('div', { class: 'tile', 'aria-hidden': 'true' }, initials(x.name)),
         h('div', { class: 'card-text' },
           h('strong', { id: nameId, title: x.name }, marked(x.name, terms)),
-          h('span', { class: 'mono', title: addrOf(x) }, marked(addrOf(x), terms)))),
+          h('span', { class: 'mono', title: addrOf(x) }, marked(addrOf(x), terms)),
+          via && h('span', { title: `via ${via}` }, `via ${via}`))),
       h('div', { class: 'card-meta' + (s ? ' running' : '') }, s ? 'Session running' : timeAgo(x.lastUsedAt)),
       h('div', { class: 'card-actions' },
         s
@@ -645,7 +653,7 @@ async function homeView() {
           : btn('go', { class: 'btn primary', onclick: (ev) => withBusy(ev.currentTarget, 'Connecting…', () => connect(x)) }, 'Connect'),
         s
           ? btn('files', { class: 'btn', href: '#/s/' + s.id + '/files' }, 'Files')
-          : btn('files', { class: 'btn', onclick: (ev) => withBusy(ev.currentTarget, 'Opening…', () => connect(x, undefined, true)) }, 'Files'),
+          : btn('files', { class: 'btn', onclick: (ev) => withBusy(ev.currentTarget, 'Opening…', () => connect(x, true)) }, 'Files'),
         h('button', { class: 'btn icon-only', type: 'button', 'data-focus': `host-${x.id}-edit`, 'aria-label': `Edit ${x.name}`, onclick: () => openHostDialog({ host: x, onSaved: saved }) }, icon('edit'))));
   }
 
@@ -843,6 +851,15 @@ async function openHostDialog({ host = null, prefill = null, pasted = '', onSave
   const saveBtn = h('button', { class: 'btn quiet', type: 'button', onclick: () => submit(false) }, 'Save');
   const goBtn = h('button', { class: 'btn primary', type: 'submit' }, 'Save & connect');
 
+  // The server to go through, offered once there is another one.
+  const others = state.hosts.filter((x) => x.id !== host?.id)
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }));
+  const jump = h('select', { class: 'input', onchange: () => { paintCheck(); runProbe(); } },
+    h('option', { value: '' }, 'Nothing, connect directly'),
+    others.map((x) => h('option', { value: String(x.id) }, `${x.name} (${addrOf(x)})`)));
+  jump.value = v.jumpHostId ? String(v.jumpHostId) : '';
+  const jumpHost = () => others.find((x) => String(x.id) === jump.value);
+
   const groupNames = groupsOf(state.hosts).filter((g) => g.key).map((g) => g.name);
   const group = h('input', { id: 'host-group', class: 'input', type: 'text', value: v.group || '', maxlength: 60, placeholder: 'None', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'host-group-hint', oninput: () => paintChips() });
   // Existing groups, one press each. Pressing the chosen one takes it off.
@@ -882,10 +899,10 @@ async function openHostDialog({ host = null, prefill = null, pasted = '', onSave
   let probeSeq = 0;
   const runProbe = debounce(async () => {
     const hv = hostIn.value.trim(), pv = Number(port.value);
+    const seq = ++probeSeq;
     probe = null;
     paintCheck();
-    if (!hv || !pv) return;
-    const seq = ++probeSeq;
+    if (!hv || !pv || jumpHost()) return;
     check.className = 'check';
     check.replaceChildren('Checking from your Cotta server…');
     try {
@@ -903,7 +920,7 @@ async function openHostDialog({ host = null, prefill = null, pasted = '', onSave
 
   // What the probe means for trust: 'new' key to pin, 'same' as pinned, or 'changed'.
   function trustState() {
-    if (!probe?.reachable) return null;
+    if (!probe?.reachable || jumpHost()) return null;
     const sameTarget = host && host.host === probe.host && host.port === probe.port;
     if (!sameTarget || !host.trusted) return 'new';
     return host.fingerprint === probe.fingerprint ? 'same' : 'changed';
@@ -912,6 +929,12 @@ async function openHostDialog({ host = null, prefill = null, pasted = '', onSave
   function paintCheck() {
     const t = trustState();
     goBtn.textContent = t === 'new' ? 'Trust, save & connect' : t === 'changed' ? 'Trust new key & connect' : 'Save & connect';
+    if (jumpHost()) {
+      check.className = 'check';
+      check.replaceChildren(h('strong', {}, `Reached through ${jumpHost().name}`),
+        h('span', {}, `Cotta can't check this server from here. ${jumpHost().name} looks up the host, and Cotta checks the server's identity when you connect, before it signs in. The first time, it shows you the fingerprint.`));
+      return;
+    }
     if (!probe) { check.className = 'check'; check.replaceChildren('Enter a host and Cotta will check it.'); return; }
     if (!probe.reachable) {
       check.className = 'check warn';
@@ -942,7 +965,7 @@ async function openHostDialog({ host = null, prefill = null, pasted = '', onSave
       name: name.value, user: user.value, host: hostIn.value, port: Number(port.value) || 0,
       authType, keyId: authType === 'key' ? Number(keySel.value) : null, password: password.value,
       hostKey: trustState() === 'new' || trustState() === 'changed' ? probe.hostKey : '',
-      group: chosenGroup(),
+      group: chosenGroup(), jumpHostId: jumpHost()?.id ?? null,
     };
     saveBtn.disabled = goBtn.disabled = true;
     try {
@@ -965,6 +988,7 @@ async function openHostDialog({ host = null, prefill = null, pasted = '', onSave
       h('label', { class: 'field' }, h('span', {}, 'User'), user),
       h('label', { class: 'field' }, h('span', {}, 'Host'), hostIn),
       h('label', { class: 'field' }, h('span', {}, 'Port'), port)),
+    others.length > 0 && h('label', { class: 'field' }, h('span', {}, 'Connect through'), jump),
     h('fieldset', {}, h('legend', {}, 'Sign in with'),
       h('label', { class: 'choice' }, rKey, h('b', {}, 'Key'), state.keys.length ? keySel : h('small', {}, 'No keys yet — add one under Keys')),
       h('label', { class: 'choice' }, rPw, h('b', {}, 'Password'), password),

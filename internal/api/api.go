@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -393,6 +394,7 @@ type hostJSON struct {
 	Fingerprint string     `json:"fingerprint,omitempty"`
 	LastUsedAt  *time.Time `json:"lastUsedAt"`
 	Group       string     `json:"group"`
+	JumpHostID  *int64     `json:"jumpHostId"` // null = connects directly
 }
 
 func toHostJSON(h *store.Host) hostJSON {
@@ -401,7 +403,7 @@ func toHostJSON(h *store.Host) hostJSON {
 		ID: h.ID, Name: h.Name, User: h.User, Host: h.Host, Port: h.Port,
 		AuthType: h.AuthType, KeyID: h.KeyID, HasPassword: len(h.PasswordEnc) > 0,
 		Trusted: h.HostKey != "", Fingerprint: fp, LastUsedAt: h.LastUsedAt,
-		Group: h.Group,
+		Group: h.Group, JumpHostID: h.JumpHostID,
 	}
 }
 
@@ -416,6 +418,8 @@ type hostInput struct {
 	HostKey  string `json:"hostKey"`  // key the user saw and chose to trust
 	// nil = not sent, as by a page from before groups: keep the stored one.
 	Group *string `json:"group"`
+	// Raw, to tell null (connect directly) from not sent (keep the stored one).
+	JumpHostID json.RawMessage `json:"jumpHostId"`
 }
 
 const maxGroupRunes = 60 // the page's group field has the same limit
@@ -466,6 +470,15 @@ func (a *API) apply(h *store.Host, in *hostInput) (string, error) {
 		}
 		h.Group = group
 	}
+	if in.JumpHostID != nil {
+		h.JumpHostID = nil
+		if err := json.Unmarshal(in.JumpHostID, &h.JumpHostID); err != nil {
+			return "Choose a saved server to connect through.", nil
+		}
+	}
+	if msg, err := a.checkRoutes(h); msg != "" || err != nil {
+		return msg, err
+	}
 
 	switch in.AuthType {
 	case "key":
@@ -504,6 +517,9 @@ func (a *API) apply(h *store.Host, in *hostInput) (string, error) {
 	} else if hostChanged {
 		h.HostKey = "" // a different machine must be trusted afresh
 	}
+	// A new jump host alone keeps the key: it is what shows that the other way
+	// leads to the same machine. If it doesn't, the person gets the warning for
+	// a changed key rather than the milder question for a new server.
 	return "", nil
 }
 
@@ -595,7 +611,13 @@ func (a *API) deleteHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := a.Store.DeleteHost(id); err != nil {
-		serverError(w, err)
+		all, _ := a.Store.ListHosts()
+		users := slices.DeleteFunc(all, func(x *store.Host) bool { return x.JumpHostID == nil || *x.JumpHostID != id })
+		if len(users) == 0 {
+			serverError(w, err)
+			return
+		}
+		fail(w, http.StatusConflict, "in_use", "Other servers connect through this one: "+names(users, ", ")+". Change their “Connect through” setting first.")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -854,9 +876,11 @@ func (a *API) listSessions(w http.ResponseWriter, _ *http.Request) {
 func (a *API) createSession(w http.ResponseWriter, r *http.Request) {
 	var b struct {
 		HostID   int64  `json:"hostId"`
-		Password string `json:"password"`
-		Cols     int    `json:"cols"`
-		Rows     int    `json:"rows"`
+		Password string `json:"password"` // for hostId itself
+		// Passwords holds typed ones by server id, for those on the way too.
+		Passwords map[int64]string `json:"passwords"`
+		Cols      int              `json:"cols"`
+		Rows      int              `json:"rows"`
 	}
 	if !readJSON(w, r, &b) {
 		return
@@ -871,41 +895,26 @@ func (a *API) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	addr := net.JoinHostPort(h.Host, strconv.Itoa(h.Port))
-	p := sshx.Params{Addr: addr, User: h.User, PinnedKey: h.HostKey, AnswerLimit: a.AnswerLimit}
-	switch h.AuthType {
-	case "key":
-		if h.KeyID == nil {
-			fail(w, http.StatusUnprocessableEntity, "invalid", "This server's key was deleted. Edit the server to choose another.")
+	all, err := a.Store.ListHosts()
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	hops, msg := route(h, all)
+	if msg != "" {
+		failAt(w, h, http.StatusUnprocessableEntity, "invalid", msg)
+		return
+	}
+	logins := make([]sshx.Params, len(hops))
+	for i, hop := range hops {
+		typed := b.Passwords[hop.ID]
+		if hop == h && typed == "" {
+			typed = b.Password
+		}
+		var ok bool
+		if logins[i], ok = a.login(w, hop, typed); !ok {
 			return
 		}
-		k, err := a.Store.GetKey(*h.KeyID)
-		if err != nil {
-			serverError(w, err)
-			return
-		}
-		pemBytes, err := a.Vault.Decrypt(purposeKey, k.PrivateEnc)
-		if err != nil {
-			serverError(w, err)
-			return
-		}
-		if p.Key, err = sshx.KeyAuth(pemBytes); err != nil {
-			serverError(w, err)
-			return
-		}
-	case "password":
-		pw, err := a.Vault.Decrypt(purposePassword, h.PasswordEnc)
-		if err != nil {
-			serverError(w, err)
-			return
-		}
-		p.Password = string(pw)
-	default: // ask
-		if b.Password == "" {
-			fail(w, http.StatusUnprocessableEntity, "password_required", "Enter the password for "+h.User+"@"+h.Host+".")
-			return
-		}
-		p.Password = b.Password
 	}
 
 	owner := a.Auth.Session(r)
@@ -913,10 +922,8 @@ func (a *API) createSession(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnauthorized, "locked", "Locked. Sign in again.")
 		return
 	}
-	s := &signin{owner: owner, host: h, addr: h.User + "@" + addr, cols: b.Cols, rows: b.Rows}
-	server := signinServer{Name: h.Name, Addr: s.addr}
-	p.Ask, p.Stalled = a.signins.asker(s, server), a.signins.stalled(s, server)
-	a.startSignin(s, func(ctx context.Context) (*ssh.Client, error) { return sshx.Dial(ctx, p) })
+	s := &signin{owner: owner, host: h, cols: b.Cols, rows: b.Rows}
+	a.startSignin(s, func(ctx context.Context) (*ssh.Client, error) { return a.dialRoute(ctx, s, hops, logins) })
 	step, done, err := s.wait(r.Context(), 0, 0)
 	if err != nil { // the browser left before it could learn about this attempt
 		a.signins.end(s, errSigninGone)

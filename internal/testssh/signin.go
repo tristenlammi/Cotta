@@ -59,7 +59,15 @@ func (s *Server) Answers() []string {
 func (s *Server) Passwords() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.passwords
+	return len(s.passwords)
+}
+
+// Received returns everything typed or sent to the server at sign-in so far:
+// passwords and answers.
+func (s *Server) Received() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Concat(s.passwords, s.answers)
 }
 
 // Connections is the number of connections open right now.

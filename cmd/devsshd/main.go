@@ -4,11 +4,16 @@
 //	go run ./cmd/devsshd [address] [questions]
 //
 // With a second argument it also asks questions at sign-in; see signIns.
+//
+// It can be a jump host: run a second one on another port and connect to that
+// port through this one. Whatever host name is asked for, it only ever connects
+// to this machine.
 package main
 
 import (
 	"log"
 	"maps"
+	"net"
 	"os"
 	"os/signal"
 	"slices"
@@ -63,6 +68,10 @@ func main() {
 		log.Fatal(err)
 	}
 	s.SetSignIn(in)
+	s.SetForward(func(addr string) (string, error) {
+		_, port, err := net.SplitHostPort(addr)
+		return net.JoinHostPort("127.0.0.1", port), err
+	})
 	log.Printf("fake SSH server on %s — user demo, password demo-password", s.Addr)
 	if in != nil {
 		log.Printf("asking questions at sign-in (%s); the code is 123456", os.Args[2])
