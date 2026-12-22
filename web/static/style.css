@@ -215,6 +215,44 @@ legend { margin-bottom: 6px; }
 .signin-text { white-space: pre-wrap; max-height: 40vh; overflow-y: auto; color: var(--ink); }
 .signin .input { font-size: 16px; } /* smaller makes iPhones zoom in */
 
+/* ---- import from an SSH config ---- */
+.import-open .short { display: none; }
+@media (max-width: 1200px) {
+  .import-open .long { display: none; }
+  .import-open .short { display: inline; }
+}
+/* Beside the sidebar on a narrow window there is no room for the search field
+   between the title and the buttons, so it takes a row of its own. */
+@media (min-width: 761px) and (max-width: 960px) {
+  .servers-head { flex-wrap: wrap; }
+  .servers-head .find { order: 3; flex: 1 0 100%; }
+  .group-toggle, .server-list .btn { scroll-margin-top: 134px; }
+}
+@media (min-width: 761px) { dialog.import { width: min(600px, calc(100vw - 24px)); } }
+.import-step { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.import code { font-family: var(--mono); font-size: .94em; }
+textarea.input.import-text { min-height: 200px; white-space: pre; }
+.import-warnings { max-height: 22dvh; overflow-y: auto; overflow-wrap: anywhere; flex: none; }
+.import-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.import-count { margin-right: auto; font-size: 13px; font-weight: 700; }
+.import-list { list-style: none; margin: 0; padding: 0; max-height: 40dvh; overflow-y: auto; border: 1px solid var(--border); border-radius: 12px; }
+.import-list li + li { border-top: 1px solid var(--hairline); }
+.import-row { display: flex; align-items: flex-start; gap: 12px; padding: 10px 14px; cursor: pointer; }
+.import-row:has(input:checked) { background: var(--tint-soft); }
+.import-row.off { cursor: default; }
+.import-row input { width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--primary); flex: none; }
+.import-text-cell { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.import-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.import-about { display: flex; flex-direction: column; font-size: 13px; color: var(--muted); }
+.import-about .mono { font-weight: 400; }
+.import-needed { color: var(--tint-ink); font-weight: 700; }
+.import-problem { color: var(--primary-strong); font-weight: 700; }
+.import-note { font-size: 13px; font-weight: 700; color: var(--tint-ink); margin-top: -8px; }
+.import-note:empty { position: absolute; left: -9999px; }
+.import .input { font-size: 16px; } /* smaller makes iPhones zoom in */
+.import textarea.input { font-size: 14px; }
+@media (pointer: coarse) { .import textarea.input { font-size: 16px; } }
+
 #toasts { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; z-index: 50; width: min(440px, calc(100vw - 24px)); pointer-events: none; }
 .toast { background: var(--ink); color: var(--surface); border-radius: 12px; padding: 12px 16px; font-weight: 600; font-size: 14px; box-shadow: 0 8px 30px rgba(43,29,22,.3); }
 

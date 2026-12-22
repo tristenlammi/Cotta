@@ -300,9 +300,36 @@ func (s *Store) GetHost(id int64) (*Host, error) {
 	return scanHost(s.db.QueryRow(`SELECT `+hostCols+` FROM hosts WHERE id = ?`, id))
 }
 
-func (s *Store) CreateHost(h *Host) error {
+func (s *Store) CreateHost(h *Host) error { return insertHost(s.db, h) }
+
+// CreateHosts adds all of hosts or none. A JumpHostID of -n means the n-th of
+// them, counting from 1, which has to come earlier in the list.
+func (s *Store) CreateHosts(hosts []*Host) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // does nothing once committed
+	for i, h := range hosts {
+		if h.JumpHostID != nil && *h.JumpHostID < 0 {
+			n := int(-*h.JumpHostID)
+			if n > i {
+				return errors.New("a jump host has to be added before the servers behind it")
+			}
+			h.JumpHostID = &hosts[n-1].ID
+		}
+		if err := insertHost(tx, h); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func insertHost(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, h *Host) error {
 	h.CreatedAt = time.Now()
-	res, err := s.db.Exec(`INSERT INTO hosts(name, user, host, port, auth_type, key_id, password_enc, host_key, created_at, group_name, jump_host_id)
+	res, err := db.Exec(`INSERT INTO hosts(name, user, host, port, auth_type, key_id, password_enc, host_key, created_at, group_name, jump_host_id)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		h.Name, h.User, h.Host, h.Port, h.AuthType, h.KeyID, h.PasswordEnc, h.HostKey, h.CreatedAt.Unix(), h.Group, h.JumpHostID)
 	if err != nil {

@@ -26,6 +26,8 @@ var (
 	userRe     = regexp.MustCompile(`^[^\s:/@]+$`)
 )
 
+const jumpWarning = "The jump host in this command isn't taken over. Add it as a server first, then choose it under “Connect through”."
+
 // ssh options that take a value (ssh(1) synopsis).
 const sshArgOpts = "BbcDEeFIiJLlmOopQRSWw"
 
@@ -81,7 +83,7 @@ func Parse(text string) (*Result, error) {
 				case 'i':
 					res.IdentityFile = val
 				case 'J':
-					res.Warnings = append(res.Warnings, "Jump hosts (-J) aren't supported yet; Cotta will connect directly.")
+					res.Warnings = append(res.Warnings, jumpWarning)
 				case 'o':
 					if err := applyOption(res, val); err != nil {
 						return nil, err
@@ -135,7 +137,7 @@ func applyOption(res *Result, kv string) error {
 	case "identityfile":
 		res.IdentityFile = v
 	case "proxyjump", "proxycommand":
-		res.Warnings = append(res.Warnings, "Jump hosts aren't supported yet; Cotta will connect directly.")
+		res.Warnings = append(res.Warnings, jumpWarning)
 	}
 	return nil
 }
@@ -183,13 +185,18 @@ func parseDest(res *Result, dest string) error {
 	if host == "" {
 		return errors.New("there's no host in that")
 	}
-	if _, err := netip.ParseAddr(host); err != nil {
-		if len(host) > 253 || !hostnameRe.MatchString(host) {
-			return errors.New("that host name doesn't look right")
-		}
+	if !validHost(host) {
+		return errors.New("that host name doesn't look right")
 	}
 	res.Host = host
 	return nil
+}
+
+func validHost(host string) bool {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	return len(host) <= 253 && hostnameRe.MatchString(host)
 }
 
 func suggestName(host string) string {

@@ -7,6 +7,7 @@ Self-hosted SSH in the browser, without the clutter.
 - **Files on the same connection.** Browse the server, drag files in from your device, download, rename and delete, without logging in a second time.
 - **One-time codes.** When a server asks for more than a password or key, such as a code from an authenticator app or a Duo approval, Cotta shows you its question. Your answer goes to the server and is never saved.
 - **Jump hosts.** Reach a server through another one you've saved, or through up to three in a row. Set "Connect through" when you add or edit a server. Cotta signs in to each with its own login and checks the identity of each.
+- **Import from SSH config.** Paste your OpenSSH `config` file (in the `.ssh` folder of your home folder) or choose it, tick the servers you want, and add them together, jump hosts included. Press "Import from SSH config" on the home page. Private key files aren't imported: add those under Keys. `Match` blocks and `Include` aren't followed; import an included file on its own.
 - **Search and groups.** Find a server by typing part of its name, address, user or group, and sort servers into groups you can fold.
 - **Saved commands.** Keep commands per server (or for all of them) as buttons under the terminal. Saved commands and anything you paste are shown for review first, and only sent when you press Send.
 - **Light and dark.** Follows your system setting, with a switch to override it.

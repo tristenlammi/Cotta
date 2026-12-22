@@ -67,6 +67,8 @@ func (a *API) Handler() http.Handler {
 	authed("POST /api/active", a.active)
 	authed("POST /api/parse", a.parse)
 	authed("POST /api/probe", a.probe)
+	authed("POST /api/import/preview", a.previewImport)
+	authed("POST /api/import", a.importHosts)
 	authed("GET /api/hosts", a.listHosts)
 	authed("POST /api/hosts", a.createHost)
 	authed("PUT /api/hosts/{id}", a.updateHost)
@@ -442,6 +444,11 @@ func cleanGroup(name string) (string, string) {
 // apply validates in and copies it onto h. It returns a user-facing message
 // when something is wrong.
 func (a *API) apply(h *store.Host, in *hostInput) (string, error) {
+	return a.applyAmong(h, in, a.Store.ListHosts)
+}
+
+// applyAmong is apply with hosts listing the servers h may connect through.
+func (a *API) applyAmong(h *store.Host, in *hostInput, hosts func() ([]*store.Host, error)) (string, error) {
 	in.Name, in.User, in.Host = strings.TrimSpace(in.Name), strings.TrimSpace(in.User), strings.TrimSpace(in.Host)
 	if in.Port == 0 {
 		in.Port = 22
@@ -476,7 +483,7 @@ func (a *API) apply(h *store.Host, in *hostInput) (string, error) {
 			return "Choose a saved server to connect through.", nil
 		}
 	}
-	if msg, err := a.checkRoutes(h); msg != "" || err != nil {
+	if msg, err := checkRoutes(h, hosts); msg != "" || err != nil {
 		return msg, err
 	}
 

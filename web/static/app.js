@@ -608,8 +608,17 @@ async function homeView() {
     h('div', { class: 'section-head servers-head' },
       h('div', { class: 'servers-title' }, h('h2', { id: 'servers-title' }, 'All servers'), total),
       finder,
+      h('button', { class: 'btn quiet import-open', type: 'button', 'aria-label': 'Import from SSH config', onclick: () => importConfig() },
+        h('span', { class: 'long' }, 'Import from SSH config'), h('span', { class: 'short' }, 'Import')),
       h('button', { class: 'btn outline', type: 'button', onclick: () => openHostDialog({ onSaved: saved }) }, icon('plus'), 'Add server')),
     status, list);
+
+  const importConfig = () => openImportDialog({
+    onImported: async (added) => {
+      await saved(added[0]); // they share a group, which is unfolded
+      toast(added.length === 1 ? 'Added 1 server.' : `Added ${added.length} servers.`);
+    },
+  });
 
   const quick = h('form', {
     class: 'quick',
@@ -714,7 +723,8 @@ async function homeView() {
       let body;
       if (!n) {
         body = h('div', { class: 'empty' }, h('strong', {}, 'No servers yet'),
-          h('span', {}, 'Paste an address or an ssh command above and Cotta will fill in the rest.'));
+          h('span', {}, 'Paste an address or an ssh command above and Cotta will fill in the rest.'),
+          h('button', { class: 'btn outline', type: 'button', 'data-focus': 'import-empty', onclick: () => importConfig() }, 'Import from SSH config'));
       } else if (!hosts.length) {
         body = h('div', { class: 'empty' }, h('strong', {}, `Nothing matches “${search.value.trim()}”`),
           h('span', {}, 'Search looks at names, addresses, user names and groups. To connect somewhere new, use quick connect at the top.'),
@@ -824,6 +834,33 @@ async function endSession(s) {
 
 // ---------- add / edit a server ----------
 
+// groupField is the group box with the existing groups under it. hostId is the
+// server being edited, if any.
+function groupField(value, hostId) {
+  const names = groupsOf(state.hosts).filter((g) => g.key).map((g) => g.name);
+  const input = h('input', { id: 'host-group', class: 'input', type: 'text', value, maxlength: 60, placeholder: 'None', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'host-group-hint', oninput: () => paint() });
+  // Existing groups, one press each. Pressing the chosen one takes it off.
+  const chips = names.map((n) => h('button', {
+    class: 'chip', type: 'button',
+    onclick: () => { input.value = groupKey(input.value.trim()) === groupKey(n) ? '' : n; paint(); },
+  }, n));
+  const paint = () => chips.forEach((c, i) => c.setAttribute('aria-pressed', String(groupKey(input.value.trim()) === groupKey(names[i]))));
+  paint();
+  return {
+    el: h('div', { class: 'field' },
+      h('span', {}, h('label', { for: 'host-group' }, 'Group'), ' (optional)'),
+      input,
+      chips.length > 0 && h('div', { class: 'chips', role: 'group', 'aria-label': 'Existing groups' }, chips),
+      h('small', { class: 'field-hint', id: 'host-group-hint' }, chips.length ? 'Pick one, or type a new name. Leave empty for no group.' : 'Type a name to start a group, such as Home or Work.')),
+    // Typing an existing group in other capitals joins it rather than starting a
+    // twin, unless this server is the only one in it and is renaming it.
+    chosen() {
+      const typed = input.value.trim().replace(/\s+/g, ' ');
+      return state.hosts.find((x) => x.id !== hostId && groupKey(x.group) === groupKey(typed))?.group ?? typed;
+    },
+  };
+}
+
 async function openHostDialog({ host = null, prefill = null, pasted = '', onSaved = () => {} } = {}) {
   try { state.keys = await api('GET', '/api/keys'); } catch { return; }
   const isNew = !host;
@@ -860,21 +897,7 @@ async function openHostDialog({ host = null, prefill = null, pasted = '', onSave
   jump.value = v.jumpHostId ? String(v.jumpHostId) : '';
   const jumpHost = () => others.find((x) => String(x.id) === jump.value);
 
-  const groupNames = groupsOf(state.hosts).filter((g) => g.key).map((g) => g.name);
-  const group = h('input', { id: 'host-group', class: 'input', type: 'text', value: v.group || '', maxlength: 60, placeholder: 'None', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'host-group-hint', oninput: () => paintChips() });
-  // Existing groups, one press each. Pressing the chosen one takes it off.
-  const chips = groupNames.map((n) => h('button', {
-    class: 'chip', type: 'button',
-    onclick: () => { group.value = groupKey(group.value.trim()) === groupKey(n) ? '' : n; paintChips(); },
-  }, n));
-  const paintChips = () => chips.forEach((c, i) => c.setAttribute('aria-pressed', String(groupKey(group.value.trim()) === groupKey(groupNames[i]))));
-  paintChips();
-  // Typing an existing group in other capitals joins it rather than starting a
-  // twin, unless this server is the only one in it and is renaming it.
-  const chosenGroup = () => {
-    const typed = group.value.trim().replace(/\s+/g, ' ');
-    return state.hosts.find((x) => x.id !== host?.id && groupKey(x.group) === groupKey(typed))?.group ?? typed;
-  };
+  const group = groupField(v.group || '', host?.id);
 
   function syncAuth() {
     keySel.style.display = rKey.checked ? '' : 'none';
@@ -965,7 +988,7 @@ async function openHostDialog({ host = null, prefill = null, pasted = '', onSave
       name: name.value, user: user.value, host: hostIn.value, port: Number(port.value) || 0,
       authType, keyId: authType === 'key' ? Number(keySel.value) : null, password: password.value,
       hostKey: trustState() === 'new' || trustState() === 'changed' ? probe.hostKey : '',
-      group: chosenGroup(), jumpHostId: jumpHost()?.id ?? null,
+      group: group.chosen(), jumpHostId: jumpHost()?.id ?? null,
     };
     saveBtn.disabled = goBtn.disabled = true;
     try {
@@ -995,11 +1018,7 @@ async function openHostDialog({ host = null, prefill = null, pasted = '', onSave
       h('label', { class: 'choice' }, rAsk, h('b', {}, 'Ask each time'), h('small', {}, 'nothing saved'))),
     check,
     h('label', { class: 'field' }, h('span', {}, 'Name'), name),
-    h('div', { class: 'field' },
-      h('span', {}, h('label', { for: 'host-group' }, 'Group'), ' (optional)'),
-      group,
-      chips.length > 0 && h('div', { class: 'chips', role: 'group', 'aria-label': 'Existing groups' }, chips),
-      h('small', { class: 'field-hint', id: 'host-group-hint' }, chips.length ? 'Pick one, or type a new name. Leave empty for no group.' : 'Type a name to start a group, such as Home or Work.')),
+    group.el,
     err,
     h('div', { class: 'dialog-actions' },
       !isNew && h('button', {
@@ -1018,6 +1037,242 @@ async function openHostDialog({ host = null, prefill = null, pasted = '', onSave
   dlg.showModal();
   if (v.host) runProbe();
   (isNew && !pasted ? paste : v.user ? name : user).focus();
+}
+
+// ---------- import from an SSH config ----------
+// The server reads the file into a list; what is ticked is added in one go.
+// Every name and value shown comes from the file, and is only ever added as text.
+
+const MAX_CONFIG_BYTES = 512 * 1024; // the server's limit too
+
+async function openImportDialog({ onImported }) {
+  try {
+    [state.keys, state.hosts] = await Promise.all([api('GET', '/api/keys'), api('GET', '/api/hosts')]);
+  } catch (e) { if (e.status !== 401) toast(e.message); return; }
+
+  let servers = [], warnings = [], byName = new Map();
+  let shownText = null;       // the text the list was made from
+  const ticks = new Map();    // name → what the person chose; others keep the default
+  let previewSeq = 0, previewUser = '', busy = false; // previewUser: the one the list was made with
+
+  const text = h('textarea', { class: 'input mono import-text', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', autocorrect: 'off', placeholder: 'Host web\n  HostName web.example.com\n  User deploy' });
+  const file = h('input', { type: 'file', hidden: true, onchange: () => readFile() });
+  const err = h('p', { class: 'error', role: 'alert' });
+
+  const user = h('input', { class: 'input mono', type: 'text', autocapitalize: 'off', autocomplete: 'off', autocorrect: 'off', spellcheck: 'false', 'aria-describedby': 'import-user-hint', oninput: () => { err.textContent = ''; refresh(); } });
+  const userField = h('div', { class: 'field' },
+    h('label', { class: 'field' }, h('span', {}, 'User name for servers that don\'t name one'), user),
+    h('small', { class: 'field-hint', id: 'import-user-hint' }, 'ssh would use the name you are signed in with on your computer. Cotta can\'t know it.'));
+
+  const radio = (val) => h('input', { type: 'radio', name: 'import-auth', value: val, checked: val === (state.keys.length ? 'key' : 'ask'), onchange: () => { keySel.style.display = rKey.checked ? '' : 'none'; } });
+  const rKey = radio('key'), rAsk = radio('ask');
+  rKey.disabled = !state.keys.length;
+  const keySel = h('select', { class: 'input', 'aria-label': 'Key' }, state.keys.map((k) => h('option', { value: String(k.id) }, k.name)));
+  keySel.style.display = rKey.checked ? '' : 'none';
+  const group = groupField('');
+
+  const warnBox = h('div', { class: 'check warn import-warnings', role: 'group', 'aria-label': 'Warnings', tabindex: 0 });
+  const count = h('p', { class: 'muted import-count', role: 'status' });
+  const note = h('p', { class: 'import-note', role: 'status' });
+  const list = h('ul', { class: 'import-list', 'aria-label': 'Servers found' });
+  const pickAll = (on) => {
+    for (const s of servers) ticks.set(s.name, on && !s.problem && s.savedId == null);
+    if (on) for (const s of servers) if (ticked(s)) bring(s);
+    note.textContent = '';
+    paintList();
+  };
+
+  const ticked = (s) => !s.problem && (ticks.get(s.name) ?? s.savedId == null);
+  // The jump hosts s can't do without: those on its way that aren't saved yet.
+  function needs(s) {
+    const out = [];
+    for (let via = byName.get(s.via); via && via.savedId == null; via = byName.get(via.via)) out.push(via);
+    return out;
+  }
+  // bring ticks what s needs and returns the names of what that added.
+  function bring(s) {
+    const added = needs(s).filter((v) => !ticked(v));
+    for (const v of added) ticks.set(v.name, true);
+    return added.map((v) => v.name);
+  }
+  function toggle(s, on) {
+    ticks.set(s.name, on);
+    note.textContent = '';
+    if (on) {
+      const added = bring(s);
+      if (added.length) note.textContent = `Also ticked ${added.join(', ')}, which ${s.name} connects through.`;
+    } else {
+      const dropped = servers.filter((x) => ticked(x) && needs(x).includes(s));
+      for (const x of dropped) ticks.set(x.name, false);
+      if (dropped.length) note.textContent = `Also unticked ${dropped.map((x) => x.name).join(', ')}, which can't connect without ${s.name}.`;
+    }
+    paintList();
+  }
+
+  function row(s, i) {
+    const who = s.user || user.value.trim();
+    const box = h('input', { type: 'checkbox', checked: ticked(s), disabled: !!s.problem, 'data-name': s.name, 'aria-labelledby': `import-name-${i}`, 'aria-describedby': `import-about-${i}`, onchange: (ev) => toggle(s, ev.currentTarget.checked) });
+    const neededBy = s.savedId == null ? servers.filter((x) => ticked(x) && needs(x).includes(s)).map((x) => x.name) : [];
+    const via = byName.get(s.via);
+    return h('li', {}, h('label', { class: 'import-row' + (s.problem ? ' off' : '') }, box,
+      h('span', { class: 'import-text-cell' },
+        h('span', { class: 'import-title' }, h('strong', { id: `import-name-${i}` }, s.name),
+          s.savedId != null && h('span', { class: 'pill' }, 'Already saved')),
+        h('span', { class: 'import-about', id: `import-about-${i}` },
+          !s.problem && h('span', { class: 'mono' }, who ? addrOf({ ...s, user: who }) : `${s.host}${s.port === 22 ? '' : ', port ' + s.port}`),
+          via && h('span', {}, `via ${via.name}${via.savedId != null && !ticked(via) ? ' (already saved)' : ''}`),
+          s.identityFile && h('span', {}, `Key file: ${s.identityFile}`),
+          neededBy.length > 0 && h('span', { class: 'import-needed' }, `Needed by ${neededBy.join(', ')}`),
+          s.problem && h('span', { class: 'import-problem' }, `Can't be added. ${s.problem}`)))));
+  }
+
+  function paintList() {
+    const at = document.activeElement?.dataset?.name;
+    const scroll = list.scrollTop;
+    list.replaceChildren(...servers.map(row));
+    list.scrollTop = scroll;
+    if (at != null) [...list.querySelectorAll('input')].find((el) => el.dataset.name === at)?.focus({ preventScroll: true });
+    const n = servers.filter(ticked).length;
+    count.textContent = `${n} of ${servers.length} ticked`;
+    addBtn.textContent = n === 1 ? 'Add 1 server' : n ? `Add ${n} servers` : 'Add servers';
+    addBtn.disabled = busy || !n;
+  }
+
+  function paint() {
+    warnBox.hidden = !warnings.length;
+    warnBox.replaceChildren(...warnings.map((w) => h('span', {}, w)));
+    userField.hidden = !servers.some((s) => !s.problem && !s.user);
+    paintList();
+  }
+
+  // preview asks the server what is in the text. It resolves with false when it
+  // couldn't, or when a later call has taken over.
+  async function preview() {
+    const seq = ++previewSeq;
+    const sent = text.value, as = user.value.trim();
+    try {
+      const r = await api('POST', '/api/import/preview', { text: sent, user: as });
+      if (seq !== previewSeq) return false;
+      shownText = sent;
+      previewUser = as;
+      servers = r.servers;
+      warnings = r.warnings;
+      byName = new Map(servers.map((s) => [s.name, s]));
+      for (const s of servers) if (ticked(s)) bring(s);
+      return true;
+    } catch (e) {
+      if (seq === previewSeq) err.textContent = e.message;
+      return false;
+    }
+  }
+  // Which servers are already saved depends on the user name typed.
+  const later = debounce(async () => { if (await preview()) paint(); }, 300);
+  function refresh() { paintList(); later(); }
+
+  async function find() {
+    err.textContent = '';
+    if (!text.value.trim()) { err.textContent = 'Paste your config, or choose the file.'; text.focus(); return; }
+    if (new Blob([text.value]).size > MAX_CONFIG_BYTES) { err.textContent = 'That is too big for an SSH config.'; return; }
+    if (text.value !== shownText) ticks.clear();
+    await withBusy(findBtn, 'Reading…', async () => {
+      if (!await preview() || !dlg.open) return;
+      if (!servers.length) {
+        err.textContent = ['No servers found. A server is a "Host" line with a name that has no * or ? in it.', ...warnings].join(' ');
+        return;
+      }
+      note.textContent = '';
+      paint();
+      show(true);
+      (list.querySelector('input:not(:disabled)') || backBtn).focus();
+    });
+  }
+
+  async function readFile() {
+    const f = file.files[0];
+    file.value = '';
+    if (!f) return;
+    err.textContent = '';
+    if (f.size > MAX_CONFIG_BYTES) { err.textContent = 'That is too big for an SSH config.'; return; }
+    try { text.value = await f.text(); } catch { err.textContent = "Couldn't read that file."; return; }
+    find();
+  }
+
+  async function add() {
+    err.textContent = '';
+    const fallback = user.value.trim();
+    // What is already saved has to be as of the name just typed.
+    if (fallback !== previewUser) {
+      if (!await preview()) return;
+      paint();
+    }
+    const chosen = servers.filter(ticked);
+    if (!chosen.length) return;
+    if (!fallback && chosen.some((s) => !s.user)) {
+      err.textContent = 'Enter the user name for servers that don\'t name one.';
+      user.focus();
+      return;
+    }
+    const inList = new Set(chosen.map((s) => s.name));
+    const body = {
+      servers: chosen.map((s) => ({
+        name: s.name, user: s.user || fallback, host: s.host, port: s.port,
+        via: inList.has(s.via) ? s.via : '',
+        jumpHostId: s.via && !inList.has(s.via) ? byName.get(s.via).savedId : null,
+      })),
+      authType: rKey.checked ? 'key' : 'ask',
+      keyId: rKey.checked ? Number(keySel.value) : null,
+      group: group.chosen(),
+    };
+    busy = true;
+    addBtn.disabled = true;
+    try {
+      const r = await api('POST', '/api/import', body);
+      dlg.close();
+      await onImported(r.servers);
+    } catch (e) {
+      busy = false;
+      err.textContent = e.message;
+      paintList();
+    }
+  }
+
+  const findBtn = h('button', { class: 'btn primary', type: 'submit' }, 'Find servers');
+  const addBtn = h('button', { class: 'btn primary', type: 'submit' }, 'Add servers');
+  const backBtn = h('button', { class: 'btn quiet', type: 'button', style: 'margin-right:auto', onclick: () => { err.textContent = ''; show(false); text.focus(); } }, 'Back');
+  const cancel = () => h('button', { class: 'btn quiet', type: 'button', onclick: () => dlg.close() }, 'Cancel');
+
+  const first = h('div', { class: 'import-step' },
+    h('p', { class: 'muted' }, 'Your SSH config is the file called ', h('code', {}, 'config'), ' in the ', h('code', {}, '.ssh'), ' folder of your home folder. Cotta reads it to list your servers and doesn\'t keep it.'),
+    h('label', { class: 'field' }, h('span', {}, 'Paste your config'), text),
+    h('div', {}, h('button', { class: 'btn outline', type: 'button', onclick: () => file.click() }, 'Choose file'), file));
+  const second = h('div', { class: 'import-step' },
+    warnBox,
+    h('div', { class: 'import-tools' }, count,
+      h('button', { class: 'btn', type: 'button', onclick: () => pickAll(true) }, 'Select all'),
+      h('button', { class: 'btn', type: 'button', onclick: () => pickAll(false) }, 'Select none')),
+    list, note, userField,
+    h('fieldset', {}, h('legend', {}, 'Sign in with'),
+      h('label', { class: 'choice' }, rKey, h('b', {}, 'Key'), state.keys.length ? keySel : h('small', {}, 'No keys yet')),
+      h('label', { class: 'choice' }, rAsk, h('b', {}, 'Ask each time'), h('small', {}, 'nothing saved')),
+      h('small', { class: 'field-hint' }, 'A config doesn\'t contain private key files, so add those under Keys. You can change each server later with Edit.')),
+    group.el);
+  const actions = h('div', { class: 'dialog-actions' });
+
+  function show(results) {
+    first.hidden = results;
+    second.hidden = !results;
+    actions.replaceChildren(...(results ? [backBtn, cancel(), addBtn] : [cancel(), findBtn]));
+  }
+
+  const dlg = h('dialog', { class: 'import', 'aria-labelledby': 'import-title', onclose: () => dlg.remove() },
+    h('form', { novalidate: true, onsubmit: (ev) => { ev.preventDefault(); if (second.hidden) find(); else if (!addBtn.disabled) add(); } },
+      h('div', { class: 'dialog-head' }, h('h2', { id: 'import-title' }, 'Import from SSH config'),
+        h('button', { class: 'btn ghost icon-only', type: 'button', 'aria-label': 'Close', onclick: () => dlg.close() }, icon('close'))),
+      first, second, err, actions));
+  show(false);
+  document.body.append(dlg);
+  dlg.showModal();
+  text.focus();
 }
 
 // ---------- keys ----------

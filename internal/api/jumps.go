@@ -48,11 +48,11 @@ func route(h *store.Host, all []*store.Host) ([]*store.Host, string) {
 }
 
 // checkRoutes looks at every connection that would use h once h is saved.
-func (a *API) checkRoutes(h *store.Host) (string, error) {
+func checkRoutes(h *store.Host, hosts func() ([]*store.Host, error)) (string, error) {
 	if h.JumpHostID == nil {
 		return "", nil // can only make them shorter
 	}
-	all, err := a.Store.ListHosts()
+	all, err := hosts()
 	if err != nil {
 		return "", err
 	}
