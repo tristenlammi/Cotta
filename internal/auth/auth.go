@@ -13,7 +13,13 @@ import (
 	"cotta/internal/vault"
 )
 
-const cookieName = "cotta_session"
+// The session cookie has another name over HTTPS. Browsers don't let a plain
+// HTTP page replace a Secure cookie, so with one name, turning HTTPS off
+// would leave people unable to sign in.
+const (
+	cookieName      = "cotta_session"
+	cookieNameHTTPS = "cotta_session_https"
+)
 
 // cookieAge only has to outlast the idle lock: the server decides when a
 // session ends, and after that its cookie is worthless. 400 days is the most
@@ -98,8 +104,12 @@ func (a *Auth) Login(w http.ResponseWriter, r *http.Request) error {
 	a.sessions[tok] = a.now()
 	a.emptyTicks = 0
 	a.mu.Unlock()
+	name := cookieName
+	if isHTTPS(r) {
+		name = cookieNameHTTPS
+	}
 	http.SetCookie(w, &http.Cookie{
-		Name: cookieName, Value: tok, Path: "/",
+		Name: name, Value: tok, Path: "/",
 		HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: isHTTPS(r),
 		MaxAge: int(cookieAge.Seconds()),
 	})
@@ -117,22 +127,30 @@ func (a *Auth) Authenticated(r *http.Request) bool { return a.check(r, false) }
 func (a *Auth) Renew(r *http.Request) bool { return a.check(r, true) }
 
 func (a *Auth) check(r *http.Request, renew bool) bool {
-	c, err := r.Cookie(cookieName)
-	if err != nil || !a.vault.Unlocked() {
+	if !a.vault.Unlocked() {
 		return false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
-	used, ok := a.sessions[c.Value]
-	if !ok || now.Sub(used) > a.idle {
-		delete(a.sessions, c.Value)
-		return false
+	// Either name will do: some proxies announce WebSockets differently from
+	// the page that signed in.
+	for _, name := range []string{cookieNameHTTPS, cookieName} {
+		c, err := r.Cookie(name)
+		if err != nil {
+			continue
+		}
+		used, ok := a.sessions[c.Value]
+		if !ok || now.Sub(used) > a.idle {
+			delete(a.sessions, c.Value)
+			continue
+		}
+		if renew {
+			a.sessions[c.Value] = now
+		}
+		return true
 	}
-	if renew {
-		a.sessions[c.Value] = now
-	}
-	return true
+	return false
 }
 
 // LockAll signs every browser out and drops the vault key from memory.
@@ -142,7 +160,9 @@ func (a *Auth) LockAll(w http.ResponseWriter) {
 	a.sessions = map[string]time.Time{}
 	a.mu.Unlock()
 	a.vault.Lock()
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	for _, name := range []string{cookieNameHTTPS, cookieName} {
+		http.SetCookie(w, &http.Cookie{Name: name, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	}
 }
 
 // Require rejects unauthenticated requests.
